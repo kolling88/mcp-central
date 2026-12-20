@@ -35,6 +35,7 @@ for _ in $(seq 1 30); do
 done
 dc exec -T central python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:10094/saude', timeout=3)" || erro "A central não respondeu. Veja: docker compose --project-directory deploy logs central"
 ok "central no ar"
+./backup.sh --agendar >/dev/null 2>&1 && ok "backup diário agendado (02:40, pasta backups/)" || echo "  ! não deu para agendar o backup diário: rode ./backup.sh --agendar"
 # montador de versões: busca o código no GitHub e monta os pacotes que os clientes baixam (menu Versões)
 if command -v systemctl >/dev/null && [[ -d /run/systemd/system ]]; then
   ./deploy/montador.sh --instalar >/dev/null && ok "montador de versões instalado" || echo "  ! montador de versões não instalado (precisa do git): o menu Versões não monta pacotes"

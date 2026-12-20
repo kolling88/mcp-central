@@ -26,7 +26,7 @@ STATUS = {"versao": "0.48.0", "commit": "abc1234def", "usuarios": {"ativos": 7, 
 
 @pytest.fixture
 def env(tmp_path):
-    s = Settings(database_url=f"sqlite:///{tmp_path / 'c.db'}", secret_key="chave-de-teste", https_only=False, data_dir=str(tmp_path / "dados"),
+    s = Settings(database_url=f"sqlite:///{tmp_path / 'c.db'}", secret_key="chave-de-teste", https_only=False, watcher_enabled=False, data_dir=str(tmp_path / "dados"),
                  public_url="https://central.exemplo.com.br")
     app = create_app(s)
     with app.state.sf() as db:
@@ -187,7 +187,11 @@ def test_cliente_por_arquivo_baixa_a_licenca(env, painel):
     assert r.status_code == 200 and "attachment" in r.headers["content-disposition"]
     with env["sf"]() as db:
         pub = licensing._unb64(service.public_key(db, env["vault"]))
-    assert licensing.verify(r.text, {licensing.key_id(pub): pub}).max_usuarios == 5
+        chave = service.public_key(db, env["vault"])
+    # o arquivo leva a chave pública na primeira linha (o painel do cliente passa a conferir sem mexer no .env)
+    linha_chave, linha_licenca = r.text.split()
+    assert linha_chave == f"MCPKEY1.{chave}"
+    assert licensing.verify(linha_licenca, {licensing.key_id(pub): pub}).max_usuarios == 5
     assert "por arquivo" in env["c"].get("/clientes").text
 
 
@@ -513,3 +517,114 @@ def test_montador_recusa_commit_de_outra_versao_e_registra_a_falha(env, montador
         assert row.status == "falhou" and "pip install falhou" in row.error
     assert not (releases.packages_dir(_data(env)) / "0.48.0").exists()
     assert not (releases.packages_dir(_data(env)) / "0.48.0.montando").exists()
+
+
+# ---------------------------------------------------------------- alertas, vigia e e-mail ----------------------------
+
+
+def _vigia(env, enviados=None, falha=""):
+    import asyncio
+
+    def sender(cfg, senha, assunto, corpo):
+        if falha:
+            raise service.ServiceError(falha)
+        enviados.append({"para": cfg["para"], "senha": senha, "assunto": assunto, "corpo": corpo})
+
+    return asyncio.run(env["app"].state.watcher.once(sender))
+
+
+def _ligar_email(c, csrf, **extra):
+    return c.post("/configuracao", data={"csrf": csrf, "acao": "email", "ligado": "on", "host": "smtp.exemplo.com.br", "porta": "587",
+                                         "seguranca": "starttls", "de": "central@exemplo.com.br", "para": "leo@exemplo.com.br, suporte@exemplo.com.br",
+                                         "usuario": "central", "senha": "senha-smtp", "nivel": "bad", **extra}, follow_redirects=True)
+
+
+def test_regras_de_alerta_configuraveis(env):
+    c = _entrar(env)
+    cid, token = _cliente_ativado(env, c)
+    csrf = _csrf(c.get("/configuracao").text)
+    disco = lambda pct: _contato(env, token, {**STATUS, "discos": [{"nome": "Servidor", "pct": pct, "total": 100, "usado": pct}]})
+    disco(80)
+    with env["sf"]() as db:
+        assert service.health(db.get(Client, cid)).reason == "Disco em 80%"
+    base = {"csrf": csrf, "acao": "regras", "disk_warn": "90", "disk_bad": "95", "silent_warn_h": "12", "silent_bad_h": "48", "license_warn_days": "10"}
+    assert "menor que o crítico" in c.post("/configuracao", data={**base, "disk_warn": "96"}, follow_redirects=True).text
+    assert "Regras de alerta salvas" in c.post("/configuracao", data=base, follow_redirects=True).text
+    try:
+        with env["sf"]() as db:
+            cli = db.get(Client, cid)
+            assert service.health(cli).level == "ok"  # 80% deixou de ser atenção
+            assert service.health(cli, utcnow() + timedelta(hours=7)).level == "ok"
+            assert service.health(cli, utcnow() + timedelta(hours=13)).reason == "Sem contato há 13 horas"
+            assert service.health(cli, utcnow() + timedelta(hours=49)).level == "bad"
+        assert "atenção em 90%" in c.get("/incidentes").text
+        # as regras sobrevivem a uma reinicialização (ficam no banco)
+        from central import alerts
+
+        service.RULES.disk_warn = 1
+        with env["sf"]() as db:
+            assert alerts.load_rules(db).disk_warn == 90
+    finally:
+        service.RULES.__dict__.update(service.Rules().__dict__)
+
+
+def test_vigia_registra_quem_parou_de_chamar_e_avisa_por_email(env):
+    c = _entrar(env)
+    cid, token = _cliente_ativado(env, c)
+    _contato(env, token)
+    csrf = _csrf(c.get("/configuracao").text)
+    assert "informe o servidor SMTP" in c.post("/configuracao", data={"csrf": csrf, "acao": "email", "ligado": "on"}, follow_redirects=True).text
+    assert "Endereço de e-mail inválido" in _ligar_email(c, csrf, para="sem-arroba").text
+    html = _ligar_email(c, csrf).text
+    assert "Avisos por e-mail salvos" in html and "senha-smtp" not in html and "Ligados" in html
+    enviados: list = []
+    assert _vigia(env, enviados) == 0  # tudo certo: nada a avisar
+    # o cliente fica 4 dias sem chamar: ninguém dispara nada, é o vigia que percebe
+    with env["sf"]() as db:
+        db.get(Client, cid).last_seen_at = utcnow() - timedelta(days=4)
+        db.commit()
+    assert _vigia(env, enviados) == 1
+    assert enviados[0]["assunto"] == "[Central MCP] Crítico: Empresa Exemplo: Sem contato há 4 dias"
+    assert enviados[0]["senha"] == "senha-smtp" and f"/clientes/{cid}" in enviados[0]["corpo"]
+    assert _vigia(env, enviados) == 0 and len(enviados) == 1  # o mesmo problema não é avisado de novo
+    # voltou a chamar: o crítico resolvido também é avisado
+    _contato(env, token)
+    assert _vigia(env, enviados) == 1 and "Resolvido" in enviados[1]["assunto"] and "Voltou a fazer contato" in enviados[1]["assunto"]
+    # problema de atenção não vai por e-mail no nível "só críticos"; no outro nível, vai
+    _contato(env, token, {**STATUS, "backup": {"ultimo": "", "ok": False, "agendado": True}})
+    assert _vigia(env, enviados) == 0
+    _ligar_email(c, csrf, nivel="warn", senha="")
+    _contato(env, token, {**STATUS, "discos": [{"nome": "Servidor", "pct": 78, "total": 100, "usado": 78}]})
+    assert _vigia(env, enviados) == 1 and "Atenção" in enviados[2]["assunto"] and enviados[2]["senha"] == "senha-smtp"
+    # atenção que vira crítico é avisada de novo
+    _contato(env, token, {**STATUS, "discos": [{"nome": "Servidor", "pct": 93, "total": 100, "usado": 93}]})
+    assert _vigia(env, enviados) == 1 and "Crítico" in enviados[3]["assunto"] and "Disco em 93%" in enviados[3]["assunto"]
+
+
+def test_falha_no_email_aparece_e_nao_perde_o_aviso(env):
+    c = _entrar(env)
+    _, token = _cliente_ativado(env, c)
+    csrf = _csrf(c.get("/configuracao").text)
+    _ligar_email(c, csrf)
+    _contato(env, token, {**STATUS, "servicos": [{"nome": "Chat IA", "ok": False}]})
+    assert _vigia(env, falha="O servidor de e-mail recusou ou não respondeu: conexão recusada") == 0
+    assert "O último envio falhou" in c.get("/configuracao").text
+    enviados: list = []
+    assert _vigia(env, enviados) == 1 and "Chat IA fora do ar" in enviados[0]["assunto"]
+    assert "O último envio falhou" not in c.get("/configuracao").text
+    # botão de teste usa o SMTP salvo
+    env["app"].state.mail_sender = lambda cfg, senha, assunto, corpo: enviados.append({"assunto": assunto})
+    assert "E-mail de teste enviado" in c.post("/configuracao", data={"csrf": csrf, "acao": "email-teste"}, follow_redirects=True).text
+    assert enviados[-1]["assunto"] == "[Central MCP] E-mail de teste"
+
+
+def test_arquivos_do_pacote_para_cliente_sem_internet(env):
+    c = _entrar(env)
+    _pacote(env, "0.48.0")
+    html = c.get("/versoes").text
+    assert "levar por arquivo" in html and "/versoes/1/imagem.tar.gz" in html
+    assert c.get("/versoes/1/manifesto.txt").text.startswith("MCPPKG1.")
+    assert c.get("/versoes/1/codigo.bundle").content == b"bundle-0.48.0"
+    assert c.get("/versoes/1/central.db").status_code == 404
+    env["c"].post("/sair", data={"csrf": _csrf(html)})
+    assert env["c"].get("/versoes/1/codigo.bundle", follow_redirects=False).status_code == 303

@@ -70,6 +70,25 @@ seguinte o servidor do cliente fica sabendo da versão liberada; o administrador
 baixa o pacote da central, confere a assinatura e o conteúdo e troca a versão, sem GitHub, Docker Hub ou PyPI. A
 central nunca manda voltar para versão mais antiga, a não ser por versão fixa.
 
+## Alertas, avisos por e-mail e backup
+
+- **Regras de alerta** (Configuração): limites de disco, horas sem contato e dias de aviso da licença por arquivo.
+  Valem para todos os clientes.
+- **Vigia**: a cada minuto a central confere os clientes pelo relógio. É ele que percebe quem parou de chamar.
+  Problema novo, problema que piorou e problema resolvido entram no histórico (menu Incidentes).
+- **Avisos por e-mail** (Configuração): SMTP, remetente e destinatários; "só os críticos" ou "críticos e de
+  atenção". Um e-mail quando o problema aparece, outro se piora e outro quando um crítico é resolvido. O mesmo
+  problema não é avisado duas vezes. A senha do SMTP fica cifrada.
+- **Backup**: o `instalar.sh` agenda o `./backup.sh` todo dia às 02:40 (banco e `.env` em `backups/`, últimas 30
+  cópias). `CENTRAL_BACKUP_COPIA=/pasta/de/rede` no `.env` copia também para fora do servidor. Os pacotes das
+  versões não entram no backup: a central monta de novo a partir do GitHub.
+
+## Cliente sem internet
+
+Marque o cliente como **Por arquivo**. A licença baixada na ficha dele já leva a chave pública: basta enviar o arquivo
+em Configuração › Licença no painel do cliente. Para atualizar, em Versões use "levar por arquivo" (manifesto, código e
+imagem), copie os três para uma pasta no servidor do cliente e rode `sudo ./atualizar.sh --pacote PASTA`.
+
 ## API do agente
 
 | Chamada | Para quê |

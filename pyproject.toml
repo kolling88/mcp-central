@@ -1,6 +1,6 @@
 [project]
 name = "mcp-central"
-version = "0.2.0"
+version = "0.3.0"
 description = "Central de licenciamento e acompanhamento dos servidores MCP Server instalados nos clientes"
 requires-python = ">=3.12"
 dependencies = [

@@ -19,10 +19,20 @@ from .db import Client, Heartbeat, aware, get_setting, log_event, set_setting, u
 KEY_SETTING = "assinatura.chave"
 ACTIVATION_HOURS = 72
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # sem 0/O e 1/I: o código é digitado à mão
-# limites fixos desta versão (viram regras configuráveis na etapa de alertas)
-DISK_WARN, DISK_BAD = 75.0, 85.0
-SILENT_WARN, SILENT_BAD = timedelta(hours=6), timedelta(days=3)
-LICENSE_WARN_DAYS = 10
+
+
+@dataclass
+class Rules:
+    """Limites que decidem a situação de cada cliente. Editáveis em Configuração (ver central.alerts)."""
+
+    disk_warn: float = 75.0
+    disk_bad: float = 85.0
+    silent_warn_h: int = 6
+    silent_bad_h: int = 72
+    license_warn_days: int = 10
+
+
+RULES = Rules()  # um processo só: Configuração troca os valores aqui e grava no banco
 
 
 class ServiceError(Exception):
@@ -193,9 +203,11 @@ def clean_status(raw: Any) -> dict:
 class Health:
     level: str = "ok"  # ok | warn | bad | off
     reasons: list[tuple[str, str]] = field(default_factory=list)  # (nível, texto)
+    keys: list[str] = field(default_factory=list)  # o assunto de cada motivo (disco, contato...), na mesma ordem
 
-    def add(self, level: str, text: str) -> None:
+    def add(self, level: str, text: str, key: str = "") -> None:
         self.reasons.append((level, text))
+        self.keys.append(key or text)
         order = {"ok": 0, "off": 1, "warn": 2, "bad": 3}
         if order[level] > order[self.level]:
             self.level = level
@@ -218,65 +230,74 @@ def main_disk(status: dict) -> float | None:
 def health(client: Client, now: datetime | None = None) -> Health:
     """Situação do cliente pelo último status e pelo tempo sem contato."""
     now = now or utcnow()
-    h = Health()
+    h, r = Health(), RULES
     st = client.status or {}
     seen = aware(client.last_seen_at)
     if client.suspended:
-        h.add("warn", "Licença suspensa")
+        h.add("warn", "Licença suspensa", "suspensa")
     if not client.token_hash and client.mode == "online":
-        h.add("off", "Aguardando a ativação no servidor do cliente" if client.activation_hash else "Sem código de ativação")
+        h.add("off", "Aguardando a ativação no servidor do cliente" if client.activation_hash else "Sem código de ativação", "ativacao")
         return h
     if client.mode == "online" and seen is not None:
         silent = now - seen
-        if silent > SILENT_BAD:
-            h.add("bad", f"Sem contato há {silent.days} dias")
-        elif silent > SILENT_WARN:
-            h.add("warn", f"Sem contato há {int(silent.total_seconds() // 3600)} horas")
+        hours = int(silent.total_seconds() // 3600)
+        if hours >= r.silent_bad_h:
+            h.add("bad", f"Sem contato há {silent.days} dias" if silent.days >= 2 else f"Sem contato há {hours} horas", "contato")
+        elif hours >= r.silent_warn_h:
+            h.add("warn", f"Sem contato há {hours} horas", "contato")
     disk = main_disk(st)
-    if disk is not None and disk >= DISK_BAD:
-        h.add("bad", f"Disco em {disk:.0f}%")
-    elif disk is not None and disk >= DISK_WARN:
-        h.add("warn", f"Disco em {disk:.0f}%")
+    if disk is not None and disk >= r.disk_bad:
+        h.add("bad", f"Disco em {disk:.0f}%", "disco")
+    elif disk is not None and disk >= r.disk_warn:
+        h.add("warn", f"Disco em {disk:.0f}%", "disco")
     for c in st.get("conexoes", []):
         if c.get("ok") is False:
-            h.add("bad", f"Conexão com o banco \"{c.get('nome')}\" falhando")
+            h.add("bad", f"Conexão com o banco \"{c.get('nome')}\" falhando", f"conexao:{c.get('nome')}")
     for s in st.get("servicos", []):
         if s.get("ok") is False:
-            h.add("bad", f"{s.get('nome')} fora do ar")
+            h.add("bad", f"{s.get('nome')} fora do ar", f"servico:{s.get('nome')}")
     if st.get("backup", {}).get("agendado") and not st.get("backup", {}).get("ok", True):
-        h.add("warn", "Backup atrasado ou com falha")
+        h.add("warn", "Backup atrasado ou com falha", "backup")
     if client.max_users and client.users is not None and client.users >= client.max_users:
-        h.add("warn", f"No limite de usuários ({client.users} de {client.max_users})")
+        h.add("warn", f"No limite de usuários ({client.users} de {client.max_users})", "limite")
     if client.license_until:
         left = (client.license_until - now.date()).days
         if left < 0:
-            h.add("bad" if left < -client.grace_days else "warn", f"Licença vencida há {-left} dia(s)")
-        elif client.mode == "arquivo" and left <= LICENSE_WARN_DAYS:
-            h.add("warn", f"Licença por arquivo vence em {left} dia(s)")
+            h.add("bad" if left < -client.grace_days else "warn", f"Licença vencida há {-left} dia(s)", "licenca")
+        elif client.mode == "arquivo" and left <= r.license_warn_days:
+            h.add("warn", f"Licença por arquivo vence em {left} dia(s)", "licenca")
+    return h
+
+
+def sync_problems(db, client: Client, now: datetime | None = None) -> Health:
+    """Compara o que pede atenção agora com o que já estava aberto para este cliente e registra só as mudanças:
+    problema novo (ou que piorou) e problema resolvido. Cada registro novo fica marcado para o aviso por e-mail.
+    Chamado a cada contato do agente e, de tempos em tempos, pelo vigia da central (cliente que parou de chamar)."""
+    h = health(client, now)
+    current = {k: [lv, t] for k, (lv, t) in zip(h.keys, h.reasons, strict=True) if lv in ("warn", "bad")}
+    known = {k: (v if isinstance(v, list) else [v, k]) for k, v in (client.open_problems or {}).items()}
+    for key, (level, text) in current.items():
+        if key not in known or (known[key][0] == "warn" and level == "bad"):
+            log_event(db, "status.problema", text, client=client, level=level, notify=True)
+    for key, (level, text) in known.items():
+        if key not in current:
+            log_event(db, "contato.voltou" if key == "contato" else "status.resolvido",
+                      "Voltou a fazer contato" if key == "contato" else f"Resolvido: {text}", client=client, level="ok",
+                      notify=level == "bad")
+    client.open_problems = current
     return h
 
 
 def contact(db, vault: Vault, client: Client, raw_status: Any, ip: str = "", history_days: int = 90) -> dict:
     """Um contato do agente: guarda o status, registra o que mudou e devolve a licença atual."""
-    before = health(client)
-    was_silent = any("Sem contato" in t for _, t in before.reasons)
     st = clean_status(raw_status)
     old_version = client.version
     client.status, client.last_seen_at, client.last_ip = st, utcnow(), ip
     client.version = st["versao"] or client.version
     client.users = st["usuarios"]["ativos"]
-    after = health(client)
     if old_version and client.version != old_version:
         log_event(db, "versao.mudou", f"Atualizou de {old_version} para {client.version}", client=client, level="ok")
-    if was_silent:
-        log_event(db, "contato.voltou", "Voltou a fazer contato", client=client, level="ok")
-    known = {t for _, t in before.reasons}
-    for level, text in after.reasons:
-        if level in ("warn", "bad") and text not in known:
-            log_event(db, "status.problema", text, client=client, level=level)
-    for level, text in before.reasons:
-        if level in ("warn", "bad") and "Sem contato" not in text and text not in {t for _, t in after.reasons}:
-            log_event(db, "status.resolvido", f"Resolvido: {text}", client=client, level="ok")
+    after = sync_problems(db, client)
     db.add(Heartbeat(client_id=client.id, version=client.version, users=client.users, disk_pct=main_disk(st),
                      level=after.level))
     db.execute(delete(Heartbeat).where(Heartbeat.client_id == client.id,

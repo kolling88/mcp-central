@@ -18,6 +18,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 PREFIX = "MCPLIC1"
+KEY_PREFIX = "MCPKEY1"  # linha com a chave pública, no arquivo de licença baixado para cliente sem internet
 DEFAULT_GRACE = 15
 MAX_FILE = 16_384
 

@@ -3,6 +3,7 @@ cliente) e o painel do administrador."""
 
 from __future__ import annotations
 
+import contextlib
 import hmac
 import secrets
 import time
@@ -23,7 +24,7 @@ from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainT
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from . import __version__, releases, service
+from . import __version__, alerts, licensing, releases, service
 from .config import Settings
 from .db import Admin, Client, Event, Heartbeat, Release, aware, log_event, make_session_factory, utcnow
 from .passwords import hash_password, password_problem, verify_password
@@ -79,11 +80,22 @@ def _br(d: date | None) -> str:
     return d.strftime("%d/%m/%Y") if d else "—"
 
 
+def _last_backup(data_dir: str) -> dict[str, Any]:
+    """O backup.sh deixa a data do último backup em <dados>/.ultimo-backup."""
+    try:
+        when = datetime.fromisoformat((Path(data_dir) / ".ultimo-backup").read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return {"quando": None, "atrasado": True}
+    return {"quando": when, "atrasado": utcnow() - aware(when) > timedelta(hours=50)}
+
+
 def create_app(settings: Settings) -> Starlette:
     sf = make_session_factory(settings.database_url)
     vault = Vault(settings.secret_key)
     with sf() as db:
         service.signing_key(db, vault)  # cria na primeira subida; falha cedo se a chave mestra mudou
+        alerts.load_rules(db)
+    watcher = alerts.Watcher(sf, vault, settings.public_url)
     env = Environment(loader=FileSystemLoader(HERE / "templates"), autoescape=select_autoescape(["html"]))
     env.filters.update(local=_local, ago=_ago, br=_br)
     login_throttle, api_throttle = Throttle(8, 600), Throttle(20, 600)
@@ -316,8 +328,8 @@ def create_app(settings: Settings) -> Starlette:
         span = (days[-1] - days[0]).days or 1
         pts = [(4 + (d - days[0]).days * 292 / span, 96 - min(by_day[d], 100) * 0.9) for d in days]
         return {"line": " ".join(f"{x:.1f},{y:.1f}" for x, y in pts), "last": pts[-1], "first_pct": by_day[days[0]],
-                "last_pct": by_day[days[-1]], "days": span, "alert_y": 96 - service.DISK_BAD * 0.9,
-                "level": "bad" if by_day[days[-1]] >= service.DISK_BAD else "warn" if by_day[days[-1]] >= service.DISK_WARN else "ok"}
+                "last_pct": by_day[days[-1]], "days": span, "alert_y": 96 - service.RULES.disk_bad * 0.9,
+                "level": "bad" if by_day[days[-1]] >= service.RULES.disk_bad else "warn" if by_day[days[-1]] >= service.RULES.disk_warn else "ok"}
 
     @panel
     async def client_contract(request: Request) -> Response:
@@ -380,6 +392,8 @@ def create_app(settings: Settings) -> Starlette:
                     flash(request, "Não há licença para baixar: o cliente está suspenso ou o contrato venceu.", "erro")
                     return go(f"/clientes/{cid}?aba=licenca")
                 slug = "".join(ch if ch.isalnum() else "-" for ch in c.name.lower()).strip("-")[:40] or "cliente"
+                # a chave pública vai junto: o painel do cliente passa a conferir as licenças sem mexer no .env
+                text = f"{licensing.KEY_PREFIX}.{service.public_key(db, vault)}\n{text}"
                 return PlainTextResponse(text + "\n", headers={
                     "Content-Disposition": f'attachment; filename="licenca-{slug}.lic"', "Cache-Control": "no-store"})
             elif action == "excluir":
@@ -413,7 +427,7 @@ def create_app(settings: Settings) -> Starlette:
         open_now = [(c, lv, t) for c in clients for lv, t in hs[c.id].reasons if lv in ("warn", "bad")]
         open_now.sort(key=lambda x: x[1] != "bad")
         return render(request, "events.html", events=events, names={c.id: c.name for c in clients}, level=level,
-                      open_now=open_now, limits=service)
+                      open_now=open_now, rules=service.RULES)
 
     @panel
     async def releases_page(request: Request) -> Response:
@@ -432,6 +446,24 @@ def create_app(settings: Settings) -> Starlette:
                       pinned=pinned, latest=latest, seen=seen, seen_row=known.get(seen.get("versao", "")),
                       busy=busy, state=releases.build_state(settings.data_dir) if busy else {},
                       installed_total=sum(installed.values()))
+
+    @panel
+    async def releases_download(request: Request) -> Response:
+        """Arquivos do pacote para levar a um cliente sem internet (manifesto, codigo.bundle, imagem.tar.gz)."""
+        name = request.path_params["arquivo"]
+        with sf() as db:
+            row = db.get(Release, request.path_params["id"])
+            if row is None or row.status != "pronta":
+                return render(request, "error.html", status_code=404, message="Versão não encontrada.")
+            if name == "manifesto.txt":
+                return PlainTextResponse(row.manifest + "\n", headers={
+                    "Content-Disposition": f'attachment; filename="manifesto-{row.version}.txt"', "Cache-Control": "no-store"})
+            path = releases.file_path(settings.data_dir, row, name)
+            if path is None:
+                return render(request, "error.html", status_code=404, message="Arquivo não encontrado.")
+            log_event(db, "versao.baixada", f"Baixou {name} da versão {row.version} pelo painel", actor=actor(request))
+            db.commit()
+        return FileResponse(path, media_type="application/octet-stream", filename=name, headers={"Cache-Control": "no-store"})
 
     @panel
     async def releases_action(request: Request) -> Response:
@@ -470,6 +502,24 @@ def create_app(settings: Settings) -> Starlette:
     async def settings_page(request: Request) -> Response:
         if request.method == "POST":
             form = await request.form()
+            if form.get("acao") in ("regras", "email", "email-teste"):
+                try:
+                    with sf() as db:
+                        if form.get("acao") == "regras":
+                            alerts.save_rules(db, form, actor(request))
+                            flash(request, "Regras de alerta salvas. Já valem para todos os clientes.")
+                        elif form.get("acao") == "email":
+                            alerts.save_mail(db, vault, form, actor(request))
+                            flash(request, "Avisos por e-mail salvos.")
+                        else:
+                            await alerts.send(db, vault, "[Central MCP] E-mail de teste",
+                                              "Este é um teste dos avisos da central do MCP Server. Se chegou, está tudo certo.",
+                                              request.app.state.mail_sender)
+                            flash(request, "E-mail de teste enviado. Confira a caixa de entrada dos destinatários.")
+                        db.commit()
+                except ServiceError as e:
+                    flash(request, str(e), "erro")
+                return go("/configuracao#alertas")
             if form.get("acao") == "github":
                 try:
                     with sf() as db:
@@ -497,7 +547,9 @@ def create_app(settings: Settings) -> Starlette:
             pub = service.public_key(db, vault)
             admins = db.scalars(select(Admin).order_by(Admin.username)).all()
             gh = releases.github_config(db, vault)
-        return render(request, "settings.html", gh={**gh, "token": bool(gh["token"])}, public_key=pub, fingerprint=service.fingerprint(pub), admins=admins,
+            mail, mail_state = alerts.mail_config(db), alerts.mail_state(db)
+        return render(request, "settings.html", rules=service.RULES, mail=mail, mail_state=mail_state,
+                      backup=_last_backup(settings.data_dir), gh={**gh, "token": bool(gh["token"])}, public_key=pub, fingerprint=service.fingerprint(pub), admins=admins,
                       s=settings, limits=service)
 
     routes = [
@@ -515,15 +567,24 @@ def create_app(settings: Settings) -> Starlette:
         Route("/clientes/{id:int}/{acao:str}", client_action, methods=["POST"]),
         Route("/licencas", licenses_page),
         Route("/versoes", releases_page),
+        Route("/versoes/{id:int}/{arquivo:str}", releases_download),
         Route("/versoes/{acao:str}", releases_action, methods=["POST"]),
         Route("/incidentes", events_page),
         Route("/configuracao", settings_page, methods=["GET", "POST"]),
         Mount("/static", StaticFiles(directory=HERE / "static"), name="static"),
     ]
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: Starlette):
+        if settings.watcher_enabled:
+            watcher.start()
+        yield
+        await watcher.stop()
+
     session_secret = service._digest("sessao:" + settings.secret_key)
-    app = Starlette(routes=routes, middleware=[Middleware(
+    app = Starlette(routes=routes, lifespan=lifespan, middleware=[Middleware(
         SessionMiddleware, secret_key=session_secret, session_cookie="central", https_only=settings.https_only,
         same_site="lax", max_age=12 * 3600)])
     app.state.sf, app.state.vault, app.state.settings = sf, vault, settings
+    app.state.watcher, app.state.mail_sender = watcher, None  # mail_sender: os testes trocam o SMTP por um de mentira
     app.state.github_latest = None  # os testes trocam a consulta ao GitHub por uma de mentira
     return app

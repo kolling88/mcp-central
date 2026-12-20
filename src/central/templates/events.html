@@ -9,5 +9,5 @@
   <div class="card-body"><div class="timeline">
   {% for e in events %}<div><time>{{ e.at | local('%d/%m %H:%M') }}</time>{{ m.dot(e.level) }}<div>{% if e.client_id %}<a href="/clientes/{{ e.client_id }}"><b>{{ names.get(e.client_id, '') }}</b></a> · {% endif %}{{ e.title }}{% if e.actor %}<div class="small muted">por {{ e.actor }}</div>{% endif %}</div></div>
   {% else %}<p class="muted">Nada registrado com esse filtro.</p>{% endfor %}</div></div></div>
-<div class="note"><b>Limites desta versão.</b> Disco: atenção em {{ limits.DISK_WARN | int }}% e crítico em {{ limits.DISK_BAD | int }}%. Sem contato: atenção após 6 horas e crítico após 3 dias. Conexão de banco ou serviço fora: crítico. Backup atrasado e limite de usuários atingido: atenção.</div>
+<div class="note"><b>Regras em vigor.</b> Disco: atenção em {{ rules.disk_warn | int }}% e crítico em {{ rules.disk_bad | int }}%. Sem contato: atenção após {{ rules.silent_warn_h }} horas e crítico após {{ rules.silent_bad_h }} horas. Conexão de banco ou serviço fora: crítico. Backup atrasado e limite de usuários atingido: atenção. <a href="/configuracao#alertas">Mudar as regras e os avisos por e-mail</a></div>
 {% endblock %}

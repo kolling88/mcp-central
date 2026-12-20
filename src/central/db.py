@@ -73,6 +73,8 @@ class Client(Base):
     version: Mapped[str] = mapped_column(String(40), default="")
     users: Mapped[int | None] = mapped_column(Integer, nullable=True)
     status: Mapped[dict] = mapped_column(JSON, default=dict)
+    # o que pedia atenção na última conferência: {assunto: nível} (ver service.sync_problems)
+    open_problems: Mapped[dict] = mapped_column(JSON, default=dict)
     # última licença emitida
     license_text: Mapped[str] = mapped_column(Text, default="")
     license_until: Mapped[date | None] = mapped_column(Date, nullable=True)
@@ -107,6 +109,9 @@ class Event(Base):
     title: Mapped[str] = mapped_column(String(300))
     detail: Mapped[str] = mapped_column(Text, default="")
     actor: Mapped[str] = mapped_column(String(80), default="")
+    # aviso por e-mail: notify marca que este acontecimento deve ser avisado; notified_at, quando o vigia tratou
+    notify: Mapped[bool] = mapped_column(Boolean, default=False)
+    notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     client: Mapped[Client | None] = relationship(back_populates="events")
 
 
@@ -174,6 +179,6 @@ def set_setting(db, key: str, value: str) -> None:
 
 
 def log_event(db, kind: str, title: str, *, client: Client | None = None, level: str = "info", detail: str = "",
-              actor: str = "") -> None:
+              actor: str = "", notify: bool = False) -> None:
     db.add(Event(client_id=client.id if client else None, kind=kind, level=level, title=title[:300], detail=detail,
-                 actor=actor))
+                 actor=actor, notify=notify))

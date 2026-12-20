@@ -14,4 +14,20 @@ fi
 cp .env "backups/env-$QUANDO"
 ls -1t backups/central-*.db 2>/dev/null | tail -n +31 | xargs -r rm -f
 ls -1t backups/env-* 2>/dev/null | tail -n +31 | xargs -r rm -f
+date -u +%Y-%m-%dT%H:%M:%S+00:00 > data/.ultimo-backup; chmod 644 data/.ultimo-backup
+# cópia para fora do servidor (pasta de rede, disco externo): CENTRAL_BACKUP_COPIA no .env
+COPIA="$(sed -n 's/^CENTRAL_BACKUP_COPIA=//p' .env | head -1 | tr -d '\r"')"
+if [[ -n "$COPIA" ]]; then
+  if mkdir -p "$COPIA" 2>/dev/null && cp -p "backups/central-$QUANDO.db" "backups/env-$QUANDO" "$COPIA/" 2>/dev/null; then
+    ls -1t "$COPIA"/central-*.db 2>/dev/null | tail -n +31 | xargs -r rm -f; ls -1t "$COPIA"/env-* 2>/dev/null | tail -n +31 | xargs -r rm -f
+    echo "  ✓ cópia em $COPIA"
+  else
+    echo "  ! não deu para copiar o backup para $COPIA" >&2
+  fi
+fi
+if [[ "${1:-}" == --agendar ]]; then
+  printf 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n40 2 * * * root %s/backup.sh >> %s/backups/backup.log 2>&1\n' "$(pwd)" "$(pwd)" > /etc/cron.d/mcp-central-backup
+  chmod 644 /etc/cron.d/mcp-central-backup
+  echo "  ✓ backup diário agendado (02:40)"
+fi
 echo "  ✓ backup em backups/central-$QUANDO.db e backups/env-$QUANDO"

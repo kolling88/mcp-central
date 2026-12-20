@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     https_only: bool = True
     # de quanto em quanto tempo o agente do cliente manda o status (minutos)
     contact_minutes: int = 15
+    # vigia da central: confere quem parou de chamar e envia os avisos por e-mail (os testes desligam)
+    watcher_enabled: bool = True
     # quantos dias de histórico de status guardar por cliente
     history_days: int = 90
 

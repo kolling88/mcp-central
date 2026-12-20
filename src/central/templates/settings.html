@@ -12,13 +12,40 @@
     <dt>Impressão digital</dt><dd class="mono">{{ fingerprint }}</dd>
     <dt>Chave pública</dt><dd class="mono" style="user-select:all">{{ public_key }}</dd></dl>
     <p class="small muted">A parte privada fica cifrada no banco da central com a CENTRAL_SECRET_KEY. Guarde uma cópia do banco e do .env fora do servidor: sem os dois não é possível emitir licenças que os clientes aceitem.</p>
-    <p class="small muted">O servidor de cada cliente recebe a chave pública na ativação. Para cliente por arquivo, ela vai em MCPSERVER_LICENSE_PUBLIC_KEYS no .env dele.</p></div></div>
+    <p class="small muted">O servidor de cada cliente recebe a chave pública na ativação. Para cliente por arquivo, ela vai junto no arquivo de licença baixado na ficha dele.</p></div></div>
   <form class="card" id="github" method="post" action="/configuracao">{{ csrf }}<input type="hidden" name="acao" value="github">
     <div class="card-head"><div><h2>GitHub das versões</h2><p>De onde a central busca o código do MCP Server. Só a central usa o token; ele nunca vai para os clientes.</p></div></div><div class="card-body stack">
     <label class="f">Repositório<input id="gh-repo" name="repo" value="{{ gh.repo }}" placeholder="dono/nome" class="mono"></label>
     <label class="f">Ramo<input id="gh-ramo" name="ramo" value="{{ gh.ramo }}" class="mono"></label>
     <label class="f">Token somente leitura<input id="gh-token" name="token" type="password" autocomplete="off" placeholder="{{ 'guardado (deixe vazio para manter)' if gh.token else 'cole o token' }}"><small>Fica cifrado no banco da central.</small></label>
     <div><button class="btn primary">Salvar</button></div></div></form>
+  <form class="card" id="alertas" method="post" action="/configuracao">{{ csrf }}<input type="hidden" name="acao" value="regras">
+    <div class="card-head"><div><h2>Regras de alerta</h2><p>Quando um cliente passa a pedir atenção. Valem para todos os clientes.</p></div></div><div class="card-body stack"><div class="form">
+    <label class="f">Disco: atenção a partir de (%)<input id="disk_warn" name="disk_warn" type="number" min="1" max="99" value="{{ rules.disk_warn | int }}"></label>
+    <label class="f">Disco: crítico a partir de (%)<input id="disk_bad" name="disk_bad" type="number" min="1" max="100" value="{{ rules.disk_bad | int }}"></label>
+    <label class="f">Sem contato: atenção após (horas)<input id="silent_warn_h" name="silent_warn_h" type="number" min="1" value="{{ rules.silent_warn_h }}"></label>
+    <label class="f">Sem contato: crítico após (horas)<input id="silent_bad_h" name="silent_bad_h" type="number" min="1" value="{{ rules.silent_bad_h }}"></label>
+    <label class="f">Licença por arquivo: avisar antes de vencer (dias)<input id="license_warn_days" name="license_warn_days" type="number" min="1" max="90" value="{{ rules.license_warn_days }}"></label></div>
+    <p class="small muted">Sempre críticos: conexão de banco falhando e serviço fora do ar. Sempre atenção: backup atrasado, limite de usuários atingido e licença suspensa.</p>
+    <div><button class="btn primary">Salvar regras</button></div></div></form>
+  <form class="card" id="email" method="post" action="/configuracao">{{ csrf }}
+    <div class="card-head"><div><h2>Avisos por e-mail</h2><p>A central avisa quando um problema aparece, piora ou um crítico é resolvido.</p></div>{{ m.pill('ok', 'Ligados') if mail.ligado else m.pill('off', 'Desligados') }}</div><div class="card-body stack">
+    {% if mail_state.erro %}<div class="alert erro">O último envio falhou ({{ mail_state.erro_em | local }}): {{ mail_state.erro }}</div>{% elif mail_state.ultimo_envio %}<p class="small muted">Último aviso enviado em {{ mail_state.ultimo_envio | local }}.</p>{% endif %}
+    <label class="check"><input type="checkbox" id="mail-ligado" name="ligado" {{ 'checked' if mail.ligado }}> Enviar avisos por e-mail</label>
+    <div class="form">
+    <label class="f">Destinatários<input id="mail-para" name="para" value="{{ mail.para }}" placeholder="voce@suaempresa.com.br, suporte@suaempresa.com.br"><small>Separados por vírgula</small></label>
+    <label class="f">Avisar<select id="mail-nivel" name="nivel"><option value="bad" {{ 'selected' if mail.nivel == 'bad' }}>Só os críticos</option><option value="warn" {{ 'selected' if mail.nivel == 'warn' }}>Críticos e de atenção</option></select></label>
+    <label class="f">Servidor SMTP<input id="mail-host" name="host" value="{{ mail.host }}" placeholder="smtp.suaempresa.com.br" class="mono"></label>
+    <label class="f">Porta<input id="mail-porta" name="porta" type="number" min="1" max="65535" value="{{ mail.porta }}"></label>
+    <label class="f">Segurança<select id="mail-seg" name="seguranca">{% for k, t in [('starttls', 'STARTTLS (porta 587)'), ('ssl', 'SSL/TLS (porta 465)'), ('nenhuma', 'Nenhuma')] %}<option value="{{ k }}" {{ 'selected' if mail.seguranca == k }}>{{ t }}</option>{% endfor %}</select></label>
+    <label class="f">Remetente<input id="mail-de" name="de" value="{{ mail.de }}" placeholder="central@suaempresa.com.br"></label>
+    <label class="f">Usuário do SMTP<input id="mail-usuario" name="usuario" value="{{ mail.usuario }}" autocomplete="off"></label>
+    <label class="f">Senha do SMTP<input id="mail-senha" name="senha" type="password" autocomplete="new-password" placeholder="{{ 'guardada (deixe vazio para manter)' if mail.tem_senha else '' }}"><small>Fica cifrada no banco da central</small></label></div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn primary" name="acao" value="email">Salvar</button><button class="btn" name="acao" value="email-teste" formnovalidate>Enviar e-mail de teste</button></div>
+    <p class="small muted">O teste usa o que está salvo: salve antes de testar.</p></div></form>
+  <div class="card"><div class="card-head"><div><h2>Backup da central</h2><p>Banco e chave mestra (.env), todo dia, na pasta <span class="mono">backups/</span> do servidor.</p></div>{{ m.pill('warn', 'Atrasado') if backup.atrasado else m.pill('ok', 'Em dia') }}</div><div class="card-body stack"><dl class="kv">
+    <dt>Último backup</dt><dd>{{ (backup.quando | local) if backup.quando else 'nenhum ainda' }}</dd></dl>
+    <p class="small muted">Sem o banco e o .env não é possível emitir licenças que os clientes aceitem. Copie a pasta <span class="mono">backups/</span> para fora deste servidor (defina <span class="mono">CENTRAL_BACKUP_COPIA</span> no .env com uma pasta de rede ou disco externo). Os pacotes das versões não entram: a central monta de novo a partir do GitHub.</p></div></div>
   <div class="card"><div class="card-head"><h2>O que o agente envia</h2></div><div class="card-body small stack">
     <p>Versão instalada, usuários cadastrados (só a contagem), disco, memória, processador, serviços no ar, se cada conexão de banco responde, data do último backup e avisos do próprio servidor.</p>
     <p><b>Nunca envia:</b> dados dos bancos do cliente, conversas do chat, nomes de usuários, senhas ou chaves de IA.</p></div></div>
