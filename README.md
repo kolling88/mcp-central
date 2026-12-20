@@ -52,12 +52,32 @@ caírem, o servidor dele segue normal até o vencimento e por mais os dias de ca
 a criação e a reativação de usuários ficam bloqueadas; ninguém que já usa é parado. Suspender um cliente faz a central
 parar de renovar.
 
+## Versões
+
+Menu **Versões**. A central busca o código do MCP Server no GitHub (repositório, ramo e token em **Configuração**; o
+token fica cifrado e nunca vai para os clientes), monta o pacote e guarda em `data/pacotes/<versão>/`:
+
+- `codigo.bundle`: o histórico do git até o commit da versão;
+- `imagem.tar.gz`: a imagem do app já montada;
+- manifesto assinado com a mesma chave das licenças, com tamanho e SHA-256 de cada arquivo.
+
+Passos: **Conferir GitHub** mostra a versão que está no ramo; **Buscar e montar** pede o pacote; **Publicar** libera
+para os clientes. Quem monta é o `deploy/montador.sh`, no servidor da central (systemd, fora do contêiner, que não
+recebe o Docker); o `instalar.sh` instala o vigia. Precisa de `git` no servidor e saída para GitHub, Docker Hub e PyPI.
+
+Por cliente (aba Licença e contrato): **Última versão publicada**, **Versão fixa** ou **Não atualizar**. No contato
+seguinte o servidor do cliente fica sabendo da versão liberada; o administrador dele clica em Atualizar, o servidor
+baixa o pacote da central, confere a assinatura e o conteúdo e troca a versão, sem GitHub, Docker Hub ou PyPI. A
+central nunca manda voltar para versão mais antiga, a não ser por versão fixa.
+
 ## API do agente
 
 | Chamada | Para quê |
 |---|---|
 | `POST /api/v1/ativar` `{codigo, versao}` | Troca o código por `token`, `chave_publica` e a primeira `licenca` |
-| `POST /api/v1/contato` (Bearer token) `{status}` | Envia o status; recebe `licenca`, `suspensa`, `intervalo_s` |
+| `POST /api/v1/contato` (Bearer token) `{status}` | Envia o status; recebe `licenca`, `suspensa`, `intervalo_s`, `versao_liberada` |
+| `GET /api/v1/versoes/{versao}` (Bearer token) | Manifesto assinado do pacote da versão |
+| `GET /api/v1/versoes/{versao}/{arquivo}` (Bearer token) | `codigo.bundle` ou `imagem.tar.gz` |
 | `GET /saude` | Conferência de que a central está no ar |
 
 ## Desenvolvimento
