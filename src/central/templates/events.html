@@ -1,0 +1,13 @@
+{% extends "base.html" %}{% import "_m.html" as m %}{% block title %}Incidentes{% endblock %}
+{% block content %}
+<div class="head"><div><h1>Incidentes</h1><p>O que pede atenção agora, pelo último status de cada cliente, e o histórico do que aconteceu.</p></div></div>
+<div class="card"><div class="card-head"><h2>Abertos agora</h2></div>
+  {% for c, lv, t in open_now %}<div class="inc"><span class="sev {{ lv }}"></span><div class="what"><b>{{ t }}</b><div class="small muted"><a href="/clientes/{{ c.id }}">{{ c.name }}</a> · último contato {{ c.last_seen_at | ago }}</div></div><div>{{ m.pill(lv, 'Crítico' if lv == 'bad' else 'Atenção') }}</div></div>
+  {% else %}<div class="card-body muted">Nenhum cliente pede atenção.</div>{% endfor %}</div>
+<div class="card"><div class="card-head"><h2>Histórico</h2>
+  <form class="filters" method="get" action="/incidentes"><select id="nivel" name="nivel" aria-label="Tipo"><option value="">Tudo</option>{% for k, t in [('bad', 'Críticos'), ('warn', 'Atenção'), ('ok', 'Resolvidos e boas notícias'), ('info', 'Ações na central')] %}<option value="{{ k }}" {{ 'selected' if level == k }}>{{ t }}</option>{% endfor %}</select><button class="btn sm">Filtrar</button></form></div>
+  <div class="card-body"><div class="timeline">
+  {% for e in events %}<div><time>{{ e.at | local('%d/%m %H:%M') }}</time>{{ m.dot(e.level) }}<div>{% if e.client_id %}<a href="/clientes/{{ e.client_id }}"><b>{{ names.get(e.client_id, '') }}</b></a> · {% endif %}{{ e.title }}{% if e.actor %}<div class="small muted">por {{ e.actor }}</div>{% endif %}</div></div>
+  {% else %}<p class="muted">Nada registrado com esse filtro.</p>{% endfor %}</div></div></div>
+<div class="note"><b>Limites desta versão.</b> Disco: atenção em {{ limits.DISK_WARN | int }}% e crítico em {{ limits.DISK_BAD | int }}%. Sem contato: atenção após 6 horas e crítico após 3 dias. Conexão de banco ou serviço fora: crítico. Backup atrasado e limite de usuários atingido: atenção.</div>
+{% endblock %}

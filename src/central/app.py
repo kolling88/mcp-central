@@ -1,0 +1,421 @@
+"""Aplicação da central: a API que o agente do cliente chama (só ele chama a central; a central nunca chama o
+cliente) e o painel do administrador."""
+
+from __future__ import annotations
+
+import hmac
+import secrets
+import time
+from collections import defaultdict, deque
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from jinja2 import Environment, FileSystemLoader, select_autoescape
+from markupsafe import Markup
+from sqlalchemy import func, select
+from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.middleware.sessions import SessionMiddleware
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
+
+from . import __version__, service
+from .config import Settings
+from .db import Admin, Client, Event, Heartbeat, aware, log_event, make_session_factory, utcnow
+from .passwords import hash_password, password_problem, verify_password
+from .service import ServiceError, Vault
+
+HERE = Path(__file__).parent
+TZ = ZoneInfo("America/Sao_Paulo")
+MAX_BODY = 256 * 1024
+MODULES = ["Chat IA", "Painéis de BI", "Claude Desktop", "ChatGPT", "Banco local"]
+
+
+class Throttle:
+    """Limite simples por chave (IP), na memória: N tentativas por janela."""
+
+    def __init__(self, limit: int, window_s: int):
+        self.limit, self.window, self.hits = limit, window_s, defaultdict(deque)
+
+    def blocked(self, key: str) -> bool:
+        q, now = self.hits[key], time.monotonic()
+        while q and now - q[0] > self.window:
+            q.popleft()
+        return len(q) >= self.limit
+
+    def hit(self, key: str) -> None:
+        self.hits[key].append(time.monotonic())
+
+
+def _local(d: datetime | None, fmt: str = "%d/%m/%Y %H:%M") -> str:
+    d = aware(d)
+    return d.astimezone(TZ).strftime(fmt) if d else "—"
+
+
+def _ago(d: datetime | None) -> str:
+    d = aware(d)
+    if d is None:
+        return "nunca"
+    s = int((utcnow() - d).total_seconds())
+    if s < 90:
+        return "agora"
+    if s < 3600:
+        return f"há {s // 60} min"
+    if s < 172800:
+        return f"há {s // 3600} h"
+    return f"há {s // 86400} dias"
+
+
+def _br(d: date | None) -> str:
+    return d.strftime("%d/%m/%Y") if d else "—"
+
+
+def create_app(settings: Settings) -> Starlette:
+    sf = make_session_factory(settings.database_url)
+    vault = Vault(settings.secret_key)
+    with sf() as db:
+        service.signing_key(db, vault)  # cria na primeira subida; falha cedo se a chave mestra mudou
+    env = Environment(loader=FileSystemLoader(HERE / "templates"), autoescape=select_autoescape(["html"]))
+    env.filters.update(local=_local, ago=_ago, br=_br)
+    login_throttle, api_throttle = Throttle(8, 600), Throttle(20, 600)
+
+    def ip_of(request: Request) -> str:
+        return request.client.host if request.client else ""
+
+    def csrf_of(request: Request) -> str:
+        if "csrf" not in request.session:
+            request.session["csrf"] = secrets.token_urlsafe(24)
+        return request.session["csrf"]
+
+    def flash(request: Request, text: str, kind: str = "ok") -> None:
+        request.session["flash"] = [*request.session.get("flash", []), [kind, text]]
+
+    def render(request: Request, template: str, status_code: int = 200, **ctx: Any) -> HTMLResponse:
+        with sf() as db:
+            attention = sum(1 for c in db.scalars(select(Client)) if service.health(c).level in ("warn", "bad"))
+        html = env.get_template(template).render(
+            request=request, path=request.url.path, admin=request.session.get("admin"), version=__version__,
+            messages=request.session.pop("flash", []), attention=attention, health=service.health,
+            csrf=Markup(f'<input type="hidden" name="csrf" value="{csrf_of(request)}">'), **ctx)
+        return HTMLResponse(html, status_code=status_code, headers={"Cache-Control": "private, no-store"})
+
+    def go(url: str) -> RedirectResponse:
+        return RedirectResponse(url, status_code=303)
+
+    def panel(handler):
+        """Exige login; nos POST, confere o CSRF."""
+        async def wrapped(request: Request) -> Response:
+            if not request.session.get("admin"):
+                return go("/entrar")
+            if request.method == "POST":
+                form = await request.form()
+                if not hmac.compare_digest(str(form.get("csrf", "")), csrf_of(request)):
+                    return PlainTextResponse("Sessão vencida. Volte e tente de novo.", status_code=403)
+            return await handler(request)
+        return wrapped
+
+    def actor(request: Request) -> str:
+        return str(request.session.get("admin") or "")
+
+    # ------------------------------------------------------------ API do agente --------------------------------------
+
+    async def _json(request: Request) -> dict:
+        body = await request.body()
+        if len(body) > MAX_BODY:
+            raise ServiceError("Pedido grande demais.")
+        try:
+            import json
+
+            data = json.loads(body or b"{}")
+        except ValueError:
+            raise ServiceError("Pedido inválido.") from None
+        if not isinstance(data, dict):
+            raise ServiceError("Pedido inválido.")
+        return data
+
+    async def api_activate(request: Request) -> Response:
+        ip = ip_of(request)
+        if api_throttle.blocked(ip):
+            return JSONResponse({"erro": "Muitas tentativas. Espere alguns minutos."}, status_code=429)
+        api_throttle.hit(ip)
+        try:
+            data = await _json(request)
+            with sf() as db:
+                out = service.activate(db, vault, str(data.get("codigo", "")), data, ip)
+                db.commit()
+        except ServiceError as e:
+            return JSONResponse({"erro": str(e)}, status_code=400)
+        return JSONResponse({**out, "intervalo_s": settings.contact_minutes * 60})
+
+    async def api_contact(request: Request) -> Response:
+        auth = request.headers.get("authorization", "")
+        token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        try:
+            data = await _json(request)
+        except ServiceError as e:
+            return JSONResponse({"erro": str(e)}, status_code=400)
+        with sf() as db:
+            client = service.client_by_token(db, token)
+            if client is None:
+                # token trocado (novo código de ativação gerado) ou cliente removido: o agente avisa o admin de lá
+                return JSONResponse({"erro": "Esta instalação não está mais ativada na central."}, status_code=401)
+            out = service.contact(db, vault, client, data.get("status"), ip_of(request), settings.history_days)
+            db.commit()
+        return JSONResponse({**out, "intervalo_s": settings.contact_minutes * 60, "versao_liberada": None})
+
+    async def healthz(request: Request) -> Response:
+        return JSONResponse({"ok": True, "versao": __version__})
+
+    # ------------------------------------------------------------ login -----------------------------------------------
+
+    async def login(request: Request) -> Response:
+        if request.method == "POST":
+            form = await request.form()
+            ip = ip_of(request)
+            if not hmac.compare_digest(str(form.get("csrf", "")), csrf_of(request)):
+                return go("/entrar")
+            if login_throttle.blocked(ip):
+                flash(request, "Muitas tentativas. Espere 10 minutos.", "erro")
+                return go("/entrar")
+            with sf() as db:
+                row = db.scalar(select(Admin).where(Admin.username == str(form.get("usuario", "")).strip().lower()))
+                ok = verify_password(str(form.get("senha", "")), row.password_hash if row else "scrypt$1$1$1$AA==$AA==")
+                if row is not None and ok:
+                    row.last_login_at = utcnow()
+                    db.commit()
+                    request.session.clear()
+                    request.session["admin"] = row.username
+                    return go("/")
+            login_throttle.hit(ip)
+            flash(request, "Usuário ou senha incorretos.", "erro")
+            return go("/entrar")
+        html = env.get_template("login.html").render(
+            messages=request.session.pop("flash", []), version=__version__,
+            csrf=Markup(f'<input type="hidden" name="csrf" value="{csrf_of(request)}">'))
+        return HTMLResponse(html)
+
+    async def logout(request: Request) -> Response:
+        request.session.clear()
+        return go("/entrar")
+
+    # ------------------------------------------------------------ painel ----------------------------------------------
+
+    @panel
+    async def overview(request: Request) -> Response:
+        with sf() as db:
+            clients = db.scalars(select(Client).order_by(Client.name)).all()
+            events = db.scalars(select(Event).where(Event.client_id.is_not(None)).order_by(Event.at.desc()).limit(8)).all()
+            names = {c.id: c.name for c in clients}
+        hs = {c.id: service.health(c) for c in clients}
+        versions: dict[str, int] = {}
+        for c in clients:
+            if c.version:
+                versions[c.version] = versions.get(c.version, 0) + 1
+        att = [c for c in clients if hs[c.id].level in ("warn", "bad")]
+        return render(request, "overview.html", clients=clients, hs=hs, att=att, events=events, names=names,
+                      versions=sorted(versions.items(), key=lambda kv: [int(p) if p.isdigit() else 0 for p in kv[0].split(".")], reverse=True),
+                      totals={"usados": sum(c.users or 0 for c in clients), "limite": sum(c.max_users for c in clients)})
+
+    @panel
+    async def clients_page(request: Request) -> Response:
+        if request.method == "POST":
+            form = await request.form()
+            name = str(form.get("nome", "")).strip()
+            if not name:
+                flash(request, "Informe o nome do cliente.", "erro")
+                return go("/clientes")
+            with sf() as db:
+                if db.scalar(select(Client.id).where(func.lower(Client.name) == name.lower())):
+                    flash(request, f"Já existe um cliente chamado {name}.", "erro")
+                    return go("/clientes")
+                c = Client(name=name, city=str(form.get("cidade", "")).strip(), erp=str(form.get("erp", "")).strip(),
+                           plan=str(form.get("plano", "")).strip(), max_users=max(0, int(form.get("usuarios") or 0)),
+                           mode="arquivo" if form.get("modo") == "arquivo" else "online", modules=list(MODULES[:3]))
+                db.add(c)
+                db.flush()
+                log_event(db, "cliente.criado", "Cliente criado", client=c, actor=actor(request))
+                code = service.new_activation_code(db, c, actor(request)) if c.mode == "online" else ""
+                db.commit()
+                cid = c.id
+            if code:
+                request.session["codigo"] = [cid, code]
+            flash(request, f"Cliente {name} criado.")
+            return go(f"/clientes/{cid}?aba=licenca")
+        with sf() as db:
+            clients = db.scalars(select(Client).order_by(Client.name)).all()
+        q, sit = request.query_params.get("q", "").strip().lower(), request.query_params.get("situacao", "")
+        hs = {c.id: service.health(c) for c in clients}
+        shown = [c for c in clients if (not q or q in (c.name + " " + c.city).lower()) and (not sit or hs[c.id].level == sit)]
+        return render(request, "clients.html", clients=shown, hs=hs, q=q, sit=sit, total=len(clients))
+
+    def _client(db, request: Request) -> Client | None:
+        return db.get(Client, int(request.path_params["id"]))
+
+    @panel
+    async def client_page(request: Request) -> Response:
+        with sf() as db:
+            c = _client(db, request)
+            if c is None:
+                return render(request, "error.html", status_code=404, message="Cliente não encontrado.")
+            events = db.scalars(select(Event).where(Event.client_id == c.id).order_by(Event.at.desc()).limit(60)).all()
+            since = utcnow() - timedelta(days=30)
+            beats = db.execute(select(Heartbeat.at, Heartbeat.disk_pct, Heartbeat.users).where(
+                Heartbeat.client_id == c.id, Heartbeat.at >= since).order_by(Heartbeat.at)).all()
+        shown = request.session.pop("codigo", None)
+        code = shown[1] if shown and shown[0] == c.id else ""
+        disk = [(aware(at), p) for at, p, _ in beats if p is not None]
+        return render(request, "client.html", c=c, h=service.health(c), events=events, code=code, modules=MODULES,
+                      aba=request.query_params.get("aba", "status"), disk=_spark(disk), public_url=settings.public_url,
+                      today=utcnow().date(), code_hours=service.ACTIVATION_HOURS)
+
+    def _spark(points: list[tuple[datetime, float]]) -> dict | None:
+        """Pontos do gráfico de disco (um por dia, o último de cada dia), já em coordenadas do SVG 300x110."""
+        by_day: dict[date, float] = {}
+        for at, pct in points:
+            by_day[at.astimezone(TZ).date()] = pct
+        days = sorted(by_day)
+        if len(days) < 2:
+            return None
+        span = (days[-1] - days[0]).days or 1
+        pts = [(4 + (d - days[0]).days * 292 / span, 96 - min(by_day[d], 100) * 0.9) for d in days]
+        return {"line": " ".join(f"{x:.1f},{y:.1f}" for x, y in pts), "last": pts[-1], "first_pct": by_day[days[0]],
+                "last_pct": by_day[days[-1]], "days": span, "alert_y": 96 - service.DISK_BAD * 0.9,
+                "level": "bad" if by_day[days[-1]] >= service.DISK_BAD else "warn" if by_day[days[-1]] >= service.DISK_WARN else "ok"}
+
+    @panel
+    async def client_contract(request: Request) -> Response:
+        form = await request.form()
+        with sf() as db:
+            c = _client(db, request)
+            if c is None:
+                return go("/clientes")
+            try:
+                until = str(form.get("contrato_ate", "")).strip()
+                c.contract_until = date.fromisoformat(until) if until else None
+                c.max_users = max(0, int(form.get("usuarios") or 0))
+                c.renew_days = min(max(int(form.get("validade") or 30), 1), 366)
+                c.grace_days = min(max(int(form.get("carencia") or 0), 0), 90)
+            except ValueError:
+                flash(request, "Confira os números e a data do contrato.", "erro")
+                return go(f"/clientes/{c.id}?aba=licenca")
+            c.plan, c.city, c.erp = (str(form.get(k, "")).strip() for k in ("plano", "cidade", "erp"))
+            c.modules = [m for m in MODULES if form.get("mod_" + m)]
+            c.mode = "arquivo" if form.get("modo") == "arquivo" else "online"
+            c.notes = str(form.get("notas", "")).strip()
+            service.license_for(db, vault, c, how="contrato alterado", force=True)
+            log_event(db, "contrato.alterado", f"Contrato alterado: {c.max_users or 'sem limite de'} usuários", client=c,
+                      actor=actor(request))
+            db.commit()
+        flash(request, "Contrato salvo. O servidor do cliente recebe a licença nova no próximo contato."
+              if c.mode == "online" else "Contrato salvo. Baixe o arquivo de licença e leve ao cliente.")
+        return go(f"/clientes/{c.id}?aba=licenca")
+
+    @panel
+    async def client_action(request: Request) -> Response:
+        action = request.path_params["acao"]
+        with sf() as db:
+            c = _client(db, request)
+            if c is None:
+                return go("/clientes")
+            cid, who = c.id, actor(request)
+            if action == "codigo":
+                request.session["codigo"] = [cid, service.new_activation_code(db, c, who)]
+                flash(request, "Código de ativação gerado. A ligação antiga deste cliente parou de valer.")
+            elif action == "suspender":
+                c.suspended = not c.suspended
+                log_event(db, "licenca.suspensa" if c.suspended else "licenca.reativada",
+                          "Licença suspensa" if c.suspended else "Licença reativada", client=c, actor=who,
+                          level="warn" if c.suspended else "ok")
+                flash(request, "Licença suspensa: a central para de renovar. O servidor do cliente segue até o fim da carência."
+                      if c.suspended else "Licença reativada.")
+            elif action == "licenca":
+                text = service.license_for(db, vault, c, how="arquivo baixado", force=True)
+                db.commit()
+                if not text:
+                    flash(request, "Não há licença para baixar: o cliente está suspenso ou o contrato venceu.", "erro")
+                    return go(f"/clientes/{cid}?aba=licenca")
+                slug = "".join(ch if ch.isalnum() else "-" for ch in c.name.lower()).strip("-")[:40] or "cliente"
+                return PlainTextResponse(text + "\n", headers={
+                    "Content-Disposition": f'attachment; filename="licenca-{slug}.lic"', "Cache-Control": "no-store"})
+            elif action == "excluir":
+                if str((await request.form()).get("confirmar", "")).strip() != c.name:
+                    flash(request, "Para excluir, digite o nome do cliente exatamente como aparece.", "erro")
+                    return go(f"/clientes/{cid}?aba=licenca")
+                log_event(db, "cliente.excluido", f"Cliente {c.name} excluído", actor=who, level="warn")
+                db.delete(c)
+                db.commit()
+                flash(request, "Cliente excluído.")
+                return go("/clientes")
+            db.commit()
+        return go(f"/clientes/{cid}?aba=licenca")
+
+    @panel
+    async def licenses_page(request: Request) -> Response:
+        with sf() as db:
+            clients = db.scalars(select(Client).order_by(Client.name)).all()
+        return render(request, "licenses.html", clients=clients, today=utcnow().date())
+
+    @panel
+    async def events_page(request: Request) -> Response:
+        level = request.query_params.get("nivel", "")
+        with sf() as db:
+            q = select(Event).order_by(Event.at.desc()).limit(200)
+            if level in ("warn", "bad", "ok", "info"):
+                q = q.where(Event.level == level)
+            events = db.scalars(q).all()
+            clients = db.scalars(select(Client).order_by(Client.name)).all()
+        hs = {c.id: service.health(c) for c in clients}
+        open_now = [(c, lv, t) for c in clients for lv, t in hs[c.id].reasons if lv in ("warn", "bad")]
+        open_now.sort(key=lambda x: x[1] != "bad")
+        return render(request, "events.html", events=events, names={c.id: c.name for c in clients}, level=level,
+                      open_now=open_now, limits=service)
+
+    @panel
+    async def settings_page(request: Request) -> Response:
+        if request.method == "POST":
+            form = await request.form()
+            new = str(form.get("nova", ""))
+            with sf() as db:
+                row = db.scalar(select(Admin).where(Admin.username == actor(request)))
+                if row is None or not verify_password(str(form.get("atual", "")), row.password_hash):
+                    flash(request, "A senha atual não confere.", "erro")
+                elif password_problem(new):
+                    flash(request, password_problem(new), "erro")
+                else:
+                    row.password_hash = hash_password(new)
+                    log_event(db, "conta.senha", "Senha da central trocada", actor=row.username)
+                    db.commit()
+                    flash(request, "Senha trocada.")
+            return go("/configuracao")
+        with sf() as db:
+            pub = service.public_key(db, vault)
+            admins = db.scalars(select(Admin).order_by(Admin.username)).all()
+        return render(request, "settings.html", public_key=pub, fingerprint=service.fingerprint(pub), admins=admins,
+                      s=settings, limits=service)
+
+    routes = [
+        Route("/api/v1/ativar", api_activate, methods=["POST"]),
+        Route("/api/v1/contato", api_contact, methods=["POST"]),
+        Route("/saude", healthz),
+        Route("/entrar", login, methods=["GET", "POST"]),
+        Route("/sair", logout, methods=["POST"]),
+        Route("/", overview),
+        Route("/clientes", clients_page, methods=["GET", "POST"]),
+        Route("/clientes/{id:int}", client_page),
+        Route("/clientes/{id:int}/contrato", client_contract, methods=["POST"]),
+        Route("/clientes/{id:int}/{acao:str}", client_action, methods=["POST"]),
+        Route("/licencas", licenses_page),
+        Route("/incidentes", events_page),
+        Route("/configuracao", settings_page, methods=["GET", "POST"]),
+        Mount("/static", StaticFiles(directory=HERE / "static"), name="static"),
+    ]
+    session_secret = service._digest("sessao:" + settings.secret_key)
+    app = Starlette(routes=routes, middleware=[Middleware(
+        SessionMiddleware, secret_key=session_secret, session_cookie="central", https_only=settings.https_only,
+        same_site="lax", max_age=12 * 3600)])
+    app.state.sf, app.state.vault, app.state.settings = sf, vault, settings
+    return app

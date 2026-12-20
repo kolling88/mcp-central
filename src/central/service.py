@@ -1,0 +1,284 @@
+"""Regras da central: chave de assinatura, ativação do servidor do cliente, contato do agente, emissão da licença e
+leitura do status recebido."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import secrets
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from typing import Any
+
+from cryptography.fernet import Fernet, InvalidToken
+from sqlalchemy import delete, select
+
+from . import licensing
+from .db import Client, Heartbeat, aware, get_setting, log_event, set_setting, utcnow
+
+KEY_SETTING = "assinatura.chave"
+ACTIVATION_HOURS = 72
+CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # sem 0/O e 1/I: o código é digitado à mão
+# limites fixos desta versão (viram regras configuráveis na etapa de alertas)
+DISK_WARN, DISK_BAD = 75.0, 85.0
+SILENT_WARN, SILENT_BAD = timedelta(hours=6), timedelta(days=3)
+LICENSE_WARN_DAYS = 10
+
+
+class ServiceError(Exception):
+    """Mensagem pronta para a tela ou para a resposta da API."""
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+class Vault:
+    """Cifra o que a central guarda em segredo (a chave que assina as licenças) com a CENTRAL_SECRET_KEY."""
+
+    def __init__(self, secret: str):
+        if not secret:
+            raise ServiceError("Defina CENTRAL_SECRET_KEY no .env: ela protege a chave que assina as licenças.")
+        self._f = Fernet(base64.urlsafe_b64encode(hashlib.sha256(("central:" + secret).encode()).digest()))
+
+    def encrypt(self, text: str) -> str:
+        return self._f.encrypt(text.encode()).decode()
+
+    def decrypt(self, token: str) -> str:
+        try:
+            return self._f.decrypt(token.encode()).decode()
+        except InvalidToken:
+            raise ServiceError("A CENTRAL_SECRET_KEY mudou: a chave de assinatura guardada não abre mais. "
+                               "Restaure a chave antiga do backup.") from None
+
+
+def signing_key(db, vault: Vault) -> str:
+    """Chave privada (PEM) que assina as licenças; criada na primeira vez."""
+    stored = get_setting(db, KEY_SETTING)
+    if stored:
+        return vault.decrypt(stored)
+    pem, _ = licensing.generate_key()
+    set_setting(db, KEY_SETTING, vault.encrypt(pem))
+    log_event(db, "chave.criada", "Chave de assinatura das licenças criada")
+    db.commit()
+    return pem
+
+
+def public_key(db, vault: Vault) -> str:
+    return licensing.public_of(signing_key(db, vault))
+
+
+def fingerprint(public_b64: str) -> str:
+    raw = licensing._unb64(public_b64)
+    hexa = licensing.key_id(raw)
+    return " ".join(hexa[i:i + 4] for i in range(0, 16, 4))
+
+
+# ---------------------------------------------------------------- ativação -------------------------------------------
+
+
+def new_activation_code(db, client: Client, actor: str = "") -> str:
+    """Gera o código que o admin do cliente digita uma vez no painel dele. O código antigo e o token antigo param de
+    valer: uma instalação copiada deixa de falar com a central."""
+    raw = "".join(secrets.choice(CODE_ALPHABET) for _ in range(12))
+    code = "-".join(raw[i:i + 4] for i in range(0, 12, 4))
+    client.activation_hash = _digest(raw)
+    client.activation_expires_at = utcnow() + timedelta(hours=ACTIVATION_HOURS)
+    client.token_hash = ""
+    log_event(db, "ativacao.codigo", "Código de ativação gerado", client=client, actor=actor)
+    return code
+
+
+def _normalize_code(code: str) -> str:
+    return "".join(ch for ch in str(code).upper() if ch.isalnum())
+
+
+def activate(db, vault: Vault, code: str, info: dict, ip: str = "") -> dict:
+    raw = _normalize_code(code)
+    client = db.scalar(select(Client).where(Client.activation_hash == _digest(raw))) if len(raw) == 12 else None
+    if client is None or not client.activation_hash:
+        raise ServiceError("Código de ativação não encontrado. Confira o código ou gere outro na central.")
+    if aware(client.activation_expires_at) is None or aware(client.activation_expires_at) < utcnow():
+        raise ServiceError("Este código de ativação venceu. Gere outro na central.")
+    token = secrets.token_urlsafe(32)
+    client.token_hash, client.activation_hash, client.activation_expires_at = _digest(token), "", None
+    client.install_id = secrets.token_hex(8)
+    client.activated_at = client.last_seen_at = utcnow()
+    client.mode, client.last_ip = "online", ip
+    client.version = str(info.get("versao", ""))[:40]
+    log_event(db, "ativacao.feita", f"Servidor ativado (versão {client.version or 'desconhecida'})", client=client,
+              level="ok", detail=f"IP {ip}" if ip else "")
+    return {"instalacao": client.install_id, "token": token, "chave_publica": public_key(db, vault),
+            "cliente": client.name, "licenca": license_for(db, vault, client, how="ativacao")}
+
+
+def client_by_token(db, token: str) -> Client | None:
+    if not token:
+        return None
+    return db.scalar(select(Client).where(Client.token_hash == _digest(token)))
+
+
+# ---------------------------------------------------------------- licença --------------------------------------------
+
+
+def license_for(db, vault: Vault, client: Client, how: str = "contato", today: date | None = None,
+                force: bool = False) -> str | None:
+    """Licença atual do cliente, renovada quando preciso. Suspenso ou com o contrato vencido: não emite outra (o
+    servidor do cliente segue com a que tem, até a carência acabar)."""
+    today = today or utcnow().date()
+    if client.suspended:
+        return None
+    until = today + timedelta(days=max(client.renew_days, 1))
+    if client.contract_until:
+        until = min(until, client.contract_until)
+        if client.contract_until < today:
+            return None
+    fresh = (client.license_text and client.license_until == until and not force)
+    if fresh:
+        return client.license_text
+    text = licensing.issue(signing_key(db, vault), cliente=client.name, max_usuarios=client.max_users,
+                           valida_ate=until.isoformat(), carencia_dias=client.grace_days, plano=client.plan,
+                           modulos=list(client.modules or []), instalacao=client.install_id)
+    client.license_text, client.license_until, client.license_issued_at = text, until, utcnow()
+    if how != "contato":
+        log_event(db, "licenca.emitida", f"Licença emitida até {until.strftime('%d/%m/%Y')} ({client.max_users or 'sem limite de'} usuários)",
+                  client=client, detail=how)
+    return text
+
+
+# ---------------------------------------------------------------- status ---------------------------------------------
+
+
+def _num(v: Any) -> float | None:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def clean_status(raw: Any) -> dict:
+    """Só o que a central espera do agente, com tamanhos limitados (o que vem do cliente não é confiável)."""
+    raw = raw if isinstance(raw, dict) else {}
+
+    def text(v: Any, n: int = 200) -> str:
+        return str(v if v is not None else "")[:n]
+
+    def items(v: Any, keys: tuple[str, ...], cap: int = 40) -> list[dict]:
+        out = []
+        for it in (v if isinstance(v, list) else [])[:cap]:
+            if isinstance(it, dict):
+                out.append({k: (it.get(k) if isinstance(it.get(k), (bool, int, float)) or it.get(k) is None
+                                else text(it.get(k))) for k in keys})
+        return out
+
+    users = raw.get("usuarios") if isinstance(raw.get("usuarios"), dict) else {}
+    backup = raw.get("backup") if isinstance(raw.get("backup"), dict) else {}
+    lic = raw.get("licenca") if isinstance(raw.get("licenca"), dict) else {}
+    return {
+        "versao": text(raw.get("versao"), 40), "commit": text(raw.get("commit"), 40),
+        "atualizado_em": text(raw.get("atualizado_em"), 40), "ligado_desde": text(raw.get("ligado_desde"), 40),
+        "usuarios": {k: int(_num(users.get(k)) or 0) for k in ("ativos", "inativos", "admins", "limite")},
+        "discos": items(raw.get("discos"), ("nome", "pct", "total", "usado")),
+        "memoria_pct": _num(raw.get("memoria_pct")), "carga_pct": _num(raw.get("carga_pct")),
+        "servicos": items(raw.get("servicos"), ("nome", "ok", "detalhe")),
+        "conexoes": items(raw.get("conexoes"), ("nome", "banco", "ok", "ms", "detalhe")),
+        "backup": {"ultimo": text(backup.get("ultimo"), 40), "ok": bool(backup.get("ok", True)),
+                   "agendado": bool(backup.get("agendado", False))},
+        "licenca": {"situacao": text(lic.get("situacao"), 20), "valida_ate": text(lic.get("valida_ate"), 20)},
+        "incidentes": items(raw.get("incidentes"), ("quando", "texto", "nivel"), cap=20),
+    }
+
+
+@dataclass
+class Health:
+    level: str = "ok"  # ok | warn | bad | off
+    reasons: list[tuple[str, str]] = field(default_factory=list)  # (nível, texto)
+
+    def add(self, level: str, text: str) -> None:
+        self.reasons.append((level, text))
+        order = {"ok": 0, "off": 1, "warn": 2, "bad": 3}
+        if order[level] > order[self.level]:
+            self.level = level
+
+    @property
+    def label(self) -> str:
+        return {"ok": "Tudo certo", "warn": "Atenção", "bad": "Crítico", "off": "Aguardando"}[self.level]
+
+    @property
+    def reason(self) -> str:
+        worst = [t for lv, t in self.reasons if lv == self.level]
+        return worst[0] if worst else ""
+
+
+def main_disk(status: dict) -> float | None:
+    pcts = [p for p in (_num(d.get("pct")) for d in (status or {}).get("discos", [])) if p is not None]
+    return max(pcts) if pcts else None
+
+
+def health(client: Client, now: datetime | None = None) -> Health:
+    """Situação do cliente pelo último status e pelo tempo sem contato."""
+    now = now or utcnow()
+    h = Health()
+    st = client.status or {}
+    seen = aware(client.last_seen_at)
+    if client.suspended:
+        h.add("warn", "Licença suspensa")
+    if not client.token_hash and client.mode == "online":
+        h.add("off", "Aguardando a ativação no servidor do cliente" if client.activation_hash else "Sem código de ativação")
+        return h
+    if client.mode == "online" and seen is not None:
+        silent = now - seen
+        if silent > SILENT_BAD:
+            h.add("bad", f"Sem contato há {silent.days} dias")
+        elif silent > SILENT_WARN:
+            h.add("warn", f"Sem contato há {int(silent.total_seconds() // 3600)} horas")
+    disk = main_disk(st)
+    if disk is not None and disk >= DISK_BAD:
+        h.add("bad", f"Disco em {disk:.0f}%")
+    elif disk is not None and disk >= DISK_WARN:
+        h.add("warn", f"Disco em {disk:.0f}%")
+    for c in st.get("conexoes", []):
+        if c.get("ok") is False:
+            h.add("bad", f"Conexão com o banco \"{c.get('nome')}\" falhando")
+    for s in st.get("servicos", []):
+        if s.get("ok") is False:
+            h.add("bad", f"{s.get('nome')} fora do ar")
+    if st.get("backup", {}).get("agendado") and not st.get("backup", {}).get("ok", True):
+        h.add("warn", "Backup atrasado ou com falha")
+    if client.max_users and client.users is not None and client.users >= client.max_users:
+        h.add("warn", f"No limite de usuários ({client.users} de {client.max_users})")
+    if client.license_until:
+        left = (client.license_until - now.date()).days
+        if left < 0:
+            h.add("bad" if left < -client.grace_days else "warn", f"Licença vencida há {-left} dia(s)")
+        elif client.mode == "arquivo" and left <= LICENSE_WARN_DAYS:
+            h.add("warn", f"Licença por arquivo vence em {left} dia(s)")
+    return h
+
+
+def contact(db, vault: Vault, client: Client, raw_status: Any, ip: str = "", history_days: int = 90) -> dict:
+    """Um contato do agente: guarda o status, registra o que mudou e devolve a licença atual."""
+    before = health(client)
+    was_silent = any("Sem contato" in t for _, t in before.reasons)
+    st = clean_status(raw_status)
+    old_version = client.version
+    client.status, client.last_seen_at, client.last_ip = st, utcnow(), ip
+    client.version = st["versao"] or client.version
+    client.users = st["usuarios"]["ativos"]
+    after = health(client)
+    if old_version and client.version != old_version:
+        log_event(db, "versao.mudou", f"Atualizou de {old_version} para {client.version}", client=client, level="ok")
+    if was_silent:
+        log_event(db, "contato.voltou", "Voltou a fazer contato", client=client, level="ok")
+    known = {t for _, t in before.reasons}
+    for level, text in after.reasons:
+        if level in ("warn", "bad") and text not in known:
+            log_event(db, "status.problema", text, client=client, level=level)
+    for level, text in before.reasons:
+        if level in ("warn", "bad") and "Sem contato" not in text and text not in {t for _, t in after.reasons}:
+            log_event(db, "status.resolvido", f"Resolvido: {text}", client=client, level="ok")
+    db.add(Heartbeat(client_id=client.id, version=client.version, users=client.users, disk_pct=main_disk(st),
+                     level=after.level))
+    db.execute(delete(Heartbeat).where(Heartbeat.client_id == client.id,
+                                       Heartbeat.at < utcnow() - timedelta(days=history_days)))
+    return {"licenca": license_for(db, vault, client), "suspensa": client.suspended, "cliente": client.name}

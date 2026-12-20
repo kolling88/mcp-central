@@ -1,0 +1,100 @@
+{% extends "base.html" %}{% import "_m.html" as m %}{% block title %}{{ c.name }}{% endblock %}
+{% block content %}
+{% set st = c.status or {} %}
+<div class="head"><div><div class="crumb"><a href="/clientes">Clientes</a> / {{ c.name }}</div>
+  <h1>{{ c.name }} {{ m.pill(h.level, h.label) }}</h1>
+  <p>{{ [c.city, c.erp, 'Por arquivo' if c.mode == 'arquivo' else 'Online', h.reason] | select | join(' · ') }}</p></div></div>
+{% if code %}
+<div class="card" style="border-color:var(--accent-line)"><div class="card-head"><div><h2>Código de ativação</h2><p>Aparece só agora. Vale por {{ code_hours }} horas e funciona uma vez.</p></div></div>
+  <div class="card-body stack"><div class="code-big">{{ code }}</div>
+    <p class="small">No painel do MCP Server do cliente, abra <b>Configuração › Licença</b>, informe o endereço da central{% if public_url %} (<span class="mono">{{ public_url }}</span>){% endif %} e este código. O servidor dele passa a chamar a central sozinho; nada precisa ser aberto na rede do cliente.</p></div></div>
+{% endif %}
+<div class="tabs">{% for k, t in [('status', 'Status do servidor'), ('licenca', 'Licença e contrato'), ('hist', 'Histórico')] %}<a href="/clientes/{{ c.id }}?aba={{ k }}" {% if aba == k %}aria-current="page"{% endif %}>{{ t }}</a>{% endfor %}</div>
+
+{% if aba == 'licenca' %}
+<div class="grid2">
+  <form class="card" method="post" action="/clientes/{{ c.id }}/contrato">{{ csrf }}
+    <div class="card-head"><div><h2>Contrato</h2><p>Ao salvar, a central assina uma licença nova com estes dados.</p></div></div>
+    <div class="card-body stack"><div class="form">
+      <label class="f">Limite de usuários<input id="usuarios" name="usuarios" type="number" min="0" value="{{ c.max_users }}"><small>0 = sem limite</small></label>
+      <label class="f">Plano<input id="plano" name="plano" value="{{ c.plan }}" maxlength="80"></label>
+      <label class="f">Contrato até<input id="contrato_ate" name="contrato_ate" type="date" value="{{ c.contract_until.isoformat() if c.contract_until else '' }}"><small>Vazio = renova enquanto não suspender</small></label>
+      <label class="f">Validade de cada licença (dias)<input id="validade" name="validade" type="number" min="1" max="366" value="{{ c.renew_days }}"><small>Renovada a cada contato do agente</small></label>
+      <label class="f">Carência offline (dias)<input id="carencia" name="carencia" type="number" min="0" max="90" value="{{ c.grace_days }}"></label>
+      <label class="f">Como se comunica<select id="modo" name="modo"><option value="online" {{ 'selected' if c.mode == 'online' }}>Online</option><option value="arquivo" {{ 'selected' if c.mode == 'arquivo' }}>Por arquivo</option></select></label>
+      <label class="f">Cidade<input id="cidade" name="cidade" value="{{ c.city }}" maxlength="120"></label>
+      <label class="f">ERP ou sistema<input id="erp" name="erp" value="{{ c.erp }}" maxlength="120"></label></div>
+      <div><div style="font-weight:500;margin-bottom:6px">Módulos</div>{% for mod in modules %}<label class="check"><input type="checkbox" id="mod-{{ loop.index }}" name="mod_{{ mod }}" {{ 'checked' if mod in (c.modules or []) }}> {{ mod }}</label>{% endfor %}
+        <p class="small muted" style="margin-top:4px">Os módulos já vão na licença, mas o MCP Server ainda não liga nem desliga recursos por eles.</p></div>
+      <label class="f">Anotações<textarea id="notas" name="notas" rows="2">{{ c.notes }}</textarea></label>
+      <div><button class="btn primary">Salvar e assinar</button></div></div>
+  </form>
+  <div class="stack">
+    <div class="card"><div class="card-head"><h2>Licença em vigor</h2></div><div class="card-body"><dl class="kv">
+      <dt>Situação</dt><dd>{% if c.suspended %}{{ m.pill('warn', 'Suspensa') }}{% elif not c.license_until %}{{ m.pill('off', 'Nenhuma emitida') }}{% elif c.license_until < today %}{{ m.pill('bad', 'Vencida') }}{% else %}{{ m.pill('ok', 'Válida') }}{% endif %}</dd>
+      <dt>Válida até</dt><dd class="num">{{ c.license_until | br }}</dd>
+      <dt>Emitida em</dt><dd>{{ c.license_issued_at | local }}</dd>
+      <dt>Usuários</dt><dd>{{ m.users(c) }}</dd>
+      <dt>Renovação</dt><dd>{{ 'Manual, por arquivo de licença' if c.mode == 'arquivo' else 'Automática a cada contato do agente' }}</dd>
+      <dt>Instalação</dt><dd class="mono">{{ c.install_id or '—' }}</dd></dl></div></div>
+    <div class="card"><div class="card-head"><h2>Ações</h2></div><div class="card-body stack">
+      <form method="post" action="/clientes/{{ c.id }}/licenca">{{ csrf }}<button class="btn">Baixar arquivo de licença</button>
+        <p class="small muted" style="margin-top:4px">Para cliente sem internet: envie o arquivo em Configuração › Licença no painel dele.</p></form>
+      <form method="post" action="/clientes/{{ c.id }}/codigo">{{ csrf }}<button class="btn">Gerar código de ativação</button>
+        <p class="small muted" style="margin-top:4px">{% if c.token_hash %}Este cliente já está ativado. Um código novo desliga a ligação atual: use ao reinstalar o servidor dele.{% elif c.activation_hash %}Há um código gerado, válido até {{ c.activation_expires_at | local }}. Gerar outro cancela esse.{% else %}Liga o servidor do cliente a esta central.{% endif %}</p></form>
+      <form method="post" action="/clientes/{{ c.id }}/suspender">{{ csrf }}<button class="btn">{{ 'Reativar licença' if c.suspended else 'Suspender licença' }}</button>
+        <p class="small muted" style="margin-top:4px">Suspensa, a central para de renovar. O servidor do cliente segue funcionando até o fim da carência e depois só não cria usuários.</p></form>
+      <form method="post" action="/clientes/{{ c.id }}/excluir">{{ csrf }}<label class="f">Excluir o cliente<input id="confirmar" name="confirmar" placeholder="Digite o nome do cliente para confirmar" autocomplete="off"></label>
+        <button class="btn" style="margin-top:6px">Excluir</button></form>
+    </div></div>
+  </div>
+</div>
+
+{% elif aba == 'hist' %}
+<div class="card"><div class="card-head"><div><h2>Histórico</h2><p>Mudanças vistas no status, licenças emitidas e ações feitas na central.</p></div></div><div class="card-body"><div class="timeline">
+  {% for e in events %}<div><time>{{ e.at | local('%d/%m %H:%M') }}</time>{{ m.dot(e.level) }}<div>{{ e.title }}{% if e.detail or e.actor %}<div class="small muted">{{ [e.detail, ('por ' ~ e.actor) if e.actor else ''] | select | join(' · ') }}</div>{% endif %}</div></div>
+  {% else %}<p class="muted">Nada registrado ainda.</p>{% endfor %}</div></div></div>
+
+{% else %}
+{% if not c.last_seen_at %}
+<div class="note">{% if c.mode == 'arquivo' %}Este cliente não tem saída para a internet: a central não recebe o status dele. A licença vai por arquivo.{% else %}O servidor deste cliente ainda não fez contato. Gere o código de ativação na aba Licença e contrato e informe no painel dele.{% endif %}</div>
+{% else %}
+<div class="grid3">
+  <div class="card"><div class="card-head"><h2>Servidor</h2></div><div class="card-body rows">
+    {% for d in st.get('discos', []) %}<div><span>Disco{% if st.discos | length > 1 %} · {{ d.nome }}{% endif %}</span>{{ m.meter(d.pct or 0, ((d.usado or 0) / 1073741824) | round | int ~ ' de ' ~ ((d.total or 0) / 1073741824) | round | int ~ ' GB', 'bad' if (d.pct or 0) >= 85 else 'warn' if (d.pct or 0) >= 75 else '') }}</div>{% endfor %}
+    {% if st.get('memoria_pct') is not none %}<div><span>Memória</span>{{ m.meter(st.memoria_pct, (st.memoria_pct | round | int) ~ '%', 'bad' if st.memoria_pct >= 92 else 'warn' if st.memoria_pct >= 80 else '') }}</div>{% endif %}
+    {% if st.get('carga_pct') is not none %}<div><span>Processador</span>{{ m.meter(st.carga_pct, (st.carga_pct | round | int) ~ '%', 'bad' if st.carga_pct >= 92 else 'warn' if st.carga_pct >= 80 else '') }}</div>{% endif %}
+    <div><span>Versão</span><span class="num">{{ c.version or '—' }}{% if st.get('commit') %} <span class="muted small mono">{{ st.commit[:7] }}</span>{% endif %}</span></div>
+    {% if st.get('atualizado_em') %}<div><span>Atualizado em</span><span class="small">{{ st.atualizado_em[:10].split('-') | reverse | join('/') }}</span></div>{% endif %}</div></div>
+  <div class="card"><div class="card-head"><h2>Serviços</h2></div><div class="card-body rows">
+    {% for s in st.get('servicos', []) %}<div><span>{{ s.nome }}{% if s.detalhe %}<div class="small muted">{{ s.detalhe }}</div>{% endif %}</span>{{ m.pill('ok', 'No ar') if s.ok else m.pill('off', 'Sem dado') if s.ok is none else m.pill('bad', 'Fora') }}</div>
+    {% else %}<p class="muted">Sem dado.</p>{% endfor %}</div></div>
+  <div class="card"><div class="card-head"><h2>Conectividade e uso</h2></div><div class="card-body rows">
+    <div><span>Último contato</span><span>{{ c.last_seen_at | ago }}<div class="small muted">{{ c.last_seen_at | local }}</div></span></div>
+    <div><span>Usuários ativos</span>{{ m.users(c) }}</div>
+    <div><span>Administradores (não contam)</span><span class="num">{{ st.get('usuarios', {}).get('admins', 0) }}</span></div>
+    <div><span>Último backup</span>{% set b = st.get('backup', {}) %}{% if not b.get('agendado') and not b.get('ultimo') %}{{ m.pill('off', 'Não agendado') }}{% else %}{{ m.pill('ok' if b.get('ok') else 'warn', (b.ultimo[:10].split('-') | reverse | join('/')) if b.get('ultimo') else 'nunca') }}{% endif %}</div></div></div>
+</div>
+<div class="grid2">
+  <div class="card"><div class="card-head"><div><h2>Conexões com os bancos do cliente</h2><p>O agente só informa se conecta e o tempo de resposta. Nenhum dado do banco sai do cliente.</p></div></div>
+    <div class="scroll"><table><thead><tr><th>Conexão</th><th>Banco</th><th>Situação</th><th>Resposta</th></tr></thead><tbody>
+    {% for x in st.get('conexoes', []) %}<tr><td class="mono">{{ x.nome }}</td><td>{{ x.banco }}</td><td>{{ m.pill('ok', 'Conecta') if x.ok else m.pill('off', 'Sem teste') if x.ok is none else m.pill('bad', 'Falha') }}</td><td class="small">{{ (x.ms ~ ' ms') if x.ok and x.ms is not none else x.detalhe }}</td></tr>
+    {% else %}<tr><td colspan="4" class="muted">Nenhuma conexão informada.</td></tr>{% endfor %}</tbody></table></div></div>
+  <div class="card"><div class="card-head"><h2>Disco nos últimos 30 dias</h2></div><div class="card-body">
+    {% if disk %}{% set cor = {'bad': 'var(--bad)', 'warn': 'var(--warn)', 'ok': 'var(--accent)'}[disk.level] %}
+    <svg viewBox="0 0 300 110" role="img" aria-label="Uso de disco de {{ disk.first_pct | round | int }}% para {{ disk.last_pct | round | int }}%" style="width:100%;height:auto;display:block">
+      <line x1="4" x2="296" y1="{{ disk.alert_y }}" y2="{{ disk.alert_y }}" stroke="var(--bad)" stroke-dasharray="3 3" stroke-width=".8"/>
+      <text x="6" y="{{ disk.alert_y - 4 }}" font-size="8" fill="var(--muted)">crítico em 85%</text>
+      <line x1="4" x2="296" y1="96" y2="96" stroke="var(--line)"/>
+      <polygon points="4,96 {{ disk.line }} 296,96" fill="{{ cor }}" opacity=".12"/><polyline points="{{ disk.line }}" fill="none" stroke="{{ cor }}" stroke-width="1.6"/>
+      <circle cx="{{ disk.last[0] }}" cy="{{ disk.last[1] }}" r="3" fill="{{ cor }}"/>
+      <text x="4" y="107" font-size="8" fill="var(--muted)">há {{ disk.days }} dia(s): {{ disk.first_pct | round | int }}%</text><text x="296" y="107" text-anchor="end" font-size="8" fill="var(--muted)">hoje: {{ disk.last_pct | round | int }}%</text></svg>
+    {% else %}<p class="muted">O gráfico aparece depois de dois dias de contato.</p>{% endif %}</div></div>
+</div>
+{% if h.reasons %}<div class="card"><div class="card-head"><h2>O que pede atenção agora</h2></div>
+  {% for lv, t in h.reasons %}<div class="inc"><span class="sev {{ lv }}"></span><div class="what"><b>{{ t }}</b></div><div>{{ m.pill(lv, {'bad': 'Crítico', 'warn': 'Atenção', 'off': 'Aguardando'}.get(lv, lv)) }}</div></div>{% endfor %}</div>{% endif %}
+{% if st.get('incidentes') %}<div class="card"><div class="card-head"><div><h2>Incidentes relatados pelo servidor</h2><p>Avisos que o próprio MCP Server do cliente registrou.</p></div></div>
+  {% for i in st.incidentes %}<div class="inc"><span class="sev {{ 'bad' if i.nivel == 'caiu' else 'ok' }}"></span><div class="what">{{ i.texto }}<div class="small muted">{{ i.quando[:16] | replace('T', ' ') }}</div></div></div>{% endfor %}</div>{% endif %}
+{% endif %}
+{% endif %}
+{% endblock %}

@@ -1,0 +1,13 @@
+{% macro pill(cls, text) %}<span class="pill {{ cls }}">{{ text }}</span>{% endmacro %}
+{% macro meter(pct, text, cls='') %}<div class="meter {{ cls }}"><i><b style="width:{{ [pct, 100] | min }}%"></b></i><span class="num">{{ text }}</span></div>{% endmacro %}
+{% macro users(c) %}{% if c.users is none %}<span class="muted small">sem dado</span>{% elif not c.max_users %}<span class="num">{{ c.users }}</span> <span class="muted small">sem limite</span>{% else %}{{ meter(c.users * 100 / c.max_users, c.users ~ ' de ' ~ c.max_users, 'bad' if c.users >= c.max_users else 'warn' if c.users >= c.max_users * 0.9 else '') }}{% endif %}{% endmacro %}
+{% macro disk(c, limits) %}{% set ds = (c.status or {}).get('discos', []) | map(attribute='pct') | select('number') | list %}{% if ds %}{% set p = ds | max %}{{ meter(p, (p | round | int) ~ '%', 'bad' if p >= 85 else 'warn' if p >= 75 else '') }}{% else %}<span class="muted small">sem dado</span>{% endif %}{% endmacro %}
+{% macro fleet_head() %}<tr><th>Cliente</th><th>Situação</th><th>Versão</th><th>Usuários</th><th>Disco</th><th>Último contato</th><th>Licença até</th></tr>{% endmacro %}
+{% macro fleet_row(c, h) %}<tr>
+  <td><b><a href="/clientes/{{ c.id }}">{{ c.name }}</a></b>{% if c.city %}<div class="muted small">{{ c.city }}</div>{% endif %}</td>
+  <td>{{ pill(h.level, h.label) }}{% if h.reason %}<div class="muted small">{{ h.reason }}</div>{% endif %}</td>
+  <td class="num">{{ c.version or '—' }}</td>
+  <td>{{ users(c) }}</td><td>{{ disk(c) }}</td>
+  <td class="small">{% if c.mode == 'arquivo' %}por arquivo{% else %}{{ c.last_seen_at | ago }}{% endif %}</td>
+  <td class="num small">{{ c.license_until | br }}</td></tr>{% endmacro %}
+{% macro dot(level) %}<span class="dot {{ {'info': 'info', 'ok': 'ok', 'warn': 'warn', 'bad': 'bad'}.get(level, '') }}"></span>{% endmacro %}

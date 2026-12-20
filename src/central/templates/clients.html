@@ -1,0 +1,22 @@
+{% extends "base.html" %}{% import "_m.html" as m %}{% block title %}Clientes{% endblock %}
+{% block content %}
+<div class="head"><div><h1>Clientes</h1><p>Cada cliente é uma instalação do MCP Server. Ao criar, a central gera o código que liga o servidor dele a esta central.</p></div></div>
+<form class="filters" method="get" action="/clientes">
+  <input id="q" type="search" name="q" value="{{ q }}" placeholder="Buscar por nome ou cidade" aria-label="Buscar cliente">
+  <select id="situacao" name="situacao" aria-label="Situação"><option value="">Todas as situações</option>
+    {% for k, t in [('ok', 'Tudo certo'), ('warn', 'Atenção'), ('bad', 'Crítico'), ('off', 'Aguardando')] %}<option value="{{ k }}" {{ 'selected' if sit == k }}>{{ t }}</option>{% endfor %}</select>
+  <button class="btn">Filtrar</button></form>
+<div class="card"><div class="scroll"><table><thead>{{ m.fleet_head() }}</thead><tbody>
+  {% for c in clients %}{{ m.fleet_row(c, hs[c.id]) }}{% else %}<tr><td colspan="7" class="muted">{{ 'Nenhum cliente com esse filtro.' if total else 'Nenhum cliente cadastrado.' }}</td></tr>{% endfor %}</tbody></table></div></div>
+<form class="card" method="post" action="/clientes" id="novo">{{ csrf }}
+  <div class="card-head"><div><h2>Novo cliente</h2><p>O limite, a validade e os módulos podem ser ajustados depois, na ficha.</p></div></div>
+  <div class="card-body stack"><div class="form">
+    <label class="f">Nome do cliente<input id="nome" name="nome" required maxlength="200"></label>
+    <label class="f">Cidade<input id="cidade" name="cidade" maxlength="120"></label>
+    <label class="f">ERP ou sistema<input id="erp" name="erp" maxlength="120"></label>
+    <label class="f">Plano<input id="plano" name="plano" maxlength="80"></label>
+    <label class="f">Limite de usuários<input id="usuarios" name="usuarios" type="number" min="0" value="10"><small>0 = sem limite. Administradores do painel não contam</small></label>
+    <label class="f">Como se comunica<select id="modo" name="modo"><option value="online">Online (o servidor dele chama a central)</option><option value="arquivo">Por arquivo (sem saída para a internet)</option></select></label>
+  </div><div><button class="btn primary">Criar cliente</button></div></div>
+</form>
+{% endblock %}

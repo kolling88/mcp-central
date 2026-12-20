@@ -1,0 +1,33 @@
+# Central do MCP Server. A porta fica só no próprio servidor (127.0.0.1): quem atende os clientes na internet é o
+# proxy HTTPS (o Caddy deste arquivo, com --profile https, ou o nginx/Caddy/túnel que o servidor já tiver).
+services:
+  central:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: mcp-central:local
+    restart: unless-stopped
+    env_file: ../.env
+    environment:
+      CENTRAL_DATABASE_URL: sqlite:////data/central.db
+      CENTRAL_TRUSTED_PROXIES: "*"
+    volumes:
+      - ../data:/data
+    ports:
+      - "${CENTRAL_BIND:-127.0.0.1}:${CENTRAL_PORTA:-10094}:10094"
+
+  caddy:
+    profiles: ["https"]
+    image: caddy:2
+    restart: unless-stopped
+    command: caddy reverse-proxy --from ${CENTRAL_DOMINIO:-localhost} --to central:10094
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy_data:/data
+    depends_on:
+      - central
+
+volumes:
+  caddy_data:

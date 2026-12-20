@@ -1,0 +1,16 @@
+{% extends "base.html" %}{% import "_m.html" as m %}{% block title %}Licenças{% endblock %}
+{% block content %}
+<div class="head"><div><h1>Licenças</h1><p>A licença define o limite de usuários, a validade e os módulos. O servidor do cliente confere a assinatura sozinho, mesmo sem internet.</p></div></div>
+<div class="tiles"><div class="tile"><div class="k">Clientes</div><div class="v num">{{ clients | length }}</div></div>
+  <div class="tile"><div class="k">Usuários contratados</div><div class="v num">{{ clients | sum(attribute='max_users') }}</div></div>
+  <div class="tile"><div class="k">Suspensas</div><div class="v num">{{ clients | selectattr('suspended') | list | length }}</div></div></div>
+<div class="card"><div class="scroll"><table><thead><tr><th>Cliente</th><th>Plano</th><th>Usuários</th><th>Válida até</th><th>Renovação</th><th>Módulos</th><th></th></tr></thead><tbody>
+  {% for c in clients %}<tr><td><b><a href="/clientes/{{ c.id }}">{{ c.name }}</a></b></td><td>{{ c.plan or '—' }}</td>
+    <td>{% if c.users is none %}<span class="num">{{ c.max_users or 'sem limite' }}</span> <span class="muted small">contratados</span>{% else %}{{ m.users(c) }}{% endif %}</td>
+    <td class="num">{{ c.license_until | br }}{% if c.license_until %}{% set left = (c.license_until - today).days %}<div class="small muted">{{ ('vencida há ' ~ -left ~ ' dia(s)') if left < 0 else (left ~ ' dia(s)') }}</div>{% endif %}</td>
+    <td>{% if c.suspended %}{{ m.pill('warn', 'Suspensa') }}{% elif c.mode == 'arquivo' %}{{ m.pill('info', 'Por arquivo') }}{% else %}{{ m.pill('ok', 'Automática') }}{% endif %}</td>
+    <td>{% for mod in c.modules or [] %}<span class="tag">{{ mod }}</span>{% endfor %}</td>
+    <td class="r"><a class="btn sm" href="/clientes/{{ c.id }}?aba=licenca">Editar</a></td></tr>
+  {% else %}<tr><td colspan="7" class="muted">Nenhum cliente cadastrado.</td></tr>{% endfor %}</tbody></table></div></div>
+<div class="note"><b>Como a carência funciona.</b> Cada licença vale alguns dias (30 por padrão) e é renovada a cada contato do agente. Sem contato, o servidor segue normal até o vencimento e por mais os dias de carência, avisando o admin do cliente. Depois disso, só a criação e a reativação de usuários ficam bloqueadas.</div>
+{% endblock %}

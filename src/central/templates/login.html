@@ -1,0 +1,14 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex">
+<title>Entrar · Central MCP Server</title><link rel="stylesheet" href="/static/app.css?v={{ version }}"></head>
+<body>
+<div class="login"><form class="card" method="post" action="/entrar">{{ csrf }}
+  <div class="card-head"><div class="brand"><span class="brand-mark">C</span><div><b>Central</b><span>MCP Server</span></div></div></div>
+  <div class="card-body stack">
+    {% for kind, text in messages %}<div class="alert {{ kind }}" role="alert">{{ text }}</div>{% endfor %}
+    <label class="f">Usuário<input id="usuario" name="usuario" autocomplete="username" required autofocus></label>
+    <label class="f">Senha<input id="senha" name="senha" type="password" autocomplete="current-password" required></label>
+    <button class="btn primary">Entrar</button>
+  </div></form></div>
+</body></html>

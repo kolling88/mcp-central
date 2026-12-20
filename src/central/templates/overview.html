@@ -1,0 +1,32 @@
+{% extends "base.html" %}{% import "_m.html" as m %}{% block title %}Visão geral{% endblock %}
+{% block content %}
+{% set n_bad = hs.values() | selectattr('level', 'equalto', 'bad') | list | length %}
+{% set n_warn = hs.values() | selectattr('level', 'equalto', 'warn') | list | length %}
+<div class="head"><div><h1>Visão geral</h1><p>Como está cada servidor de cliente agora, pelo último status que o agente enviou.</p></div>
+  <div class="actions"><a class="btn" href="/incidentes">Ver incidentes</a><a class="btn primary" href="/clientes#novo">Novo cliente</a></div></div>
+<div class="tiles">
+  <div class="tile"><div class="k">Clientes</div><div class="v num">{{ clients | length }}</div><div class="s">{{ clients | selectattr('mode', 'equalto', 'arquivo') | list | length }} por arquivo</div></div>
+  <div class="tile {{ 'bad' if n_bad }}"><div class="k">Críticos</div><div class="v num">{{ n_bad }}</div><div class="s">pedem ação hoje</div></div>
+  <div class="tile {{ 'warn' if n_warn }}"><div class="k">Em atenção</div><div class="v num">{{ n_warn }}</div><div class="s">acompanhar</div></div>
+  <div class="tile"><div class="k">Usuários em uso</div><div class="v num">{{ totals.usados }}</div><div class="s">de {{ totals.limite }} contratados</div></div>
+</div>
+{% if not clients %}
+<div class="card"><div class="empty"><h2>Nenhum cliente ainda</h2><p>Cadastre o primeiro cliente para gerar o código de ativação do servidor dele.</p><p style="margin-top:12px"><a class="btn primary" href="/clientes#novo">Novo cliente</a></p></div></div>
+{% else %}
+{% if att %}
+<div class="card"><div class="card-head"><div><h2>Precisam de atenção</h2><p>Clique no cliente para abrir a ficha.</p></div></div>
+  <div class="scroll"><table><thead>{{ m.fleet_head() }}</thead><tbody>{% for c in att %}{{ m.fleet_row(c, hs[c.id]) }}{% endfor %}</tbody></table></div></div>
+{% endif %}
+<div class="grid2">
+  <div class="card"><div class="card-head"><h2>Versões instaladas</h2></div><div class="card-body">
+    {% for v, n in versions %}<div class="vbar"><span class="num">{{ v }}</span><i class="{{ 'old' if not loop.first }}" style="width:{{ n * 100 / clients | length }}%"></i><span class="small muted">{{ n }} cliente{{ 's' if n > 1 }}</span></div>
+    {% else %}<p class="muted">Nenhum servidor informou a versão ainda.</p>{% endfor %}
+    {% if versions | length > 1 %}<p class="small muted" style="margin-top:8px">Em cinza, versões anteriores à mais nova em uso.</p>{% endif %}</div></div>
+  <div class="card"><div class="card-head"><h2>Últimos acontecimentos</h2><a href="/incidentes" class="small">Ver todos</a></div><div class="card-body"><div class="timeline">
+    {% for e in events %}<div><time>{{ e.at | local('%d/%m %H:%M') }}</time>{{ m.dot(e.level) }}<div><b>{{ names.get(e.client_id, '') }}</b><div class="small muted">{{ e.title }}</div></div></div>
+    {% else %}<p class="muted">Nada aconteceu ainda.</p>{% endfor %}</div></div></div>
+</div>
+<div class="card"><div class="card-head"><h2>Todos os clientes</h2><a href="/clientes" class="small">Abrir lista completa</a></div>
+  <div class="scroll"><table><thead>{{ m.fleet_head() }}</thead><tbody>{% for c in clients %}{{ m.fleet_row(c, hs[c.id]) }}{% endfor %}</tbody></table></div></div>
+{% endif %}
+{% endblock %}
