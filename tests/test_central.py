@@ -455,7 +455,7 @@ esac
     def rodar(**extra):
         e = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}", "CENTRAL_MONTADOR_ORIGEM": str(origem),
              "CENTRAL_DATABASE_URL": s.database_url, "CENTRAL_SECRET_KEY": s.secret_key, "CENTRAL_DATA_DIR": s.data_dir, **extra}
-        return subprocess.run(["bash", str(raiz / "deploy" / "montador.sh"), "--rodar"], env=e, capture_output=True, text=True, timeout=120)
+        return subprocess.run(["bash", str(raiz / "deploy" / "montador.sh"), "--rodar"], check=False, env=e, capture_output=True, text=True, timeout=120)
 
     return {"rodar": rodar, "git": git, "origem": origem}
 
@@ -482,7 +482,7 @@ def test_montador_busca_monta_e_registra(env, montador):
     assert gzip.decompress((pasta / "imagem.tar.gz").read_bytes()) == f"imagem-de-mentira mcpserver:pacote-{commit[:12]}".encode()
     assert man["imagem"] == f"mcpserver:pacote-{commit[:12]}"
     # o bundle é um git de verdade: um clone avança até o commit da versão
-    heads = subprocess.run(["git", "bundle", "list-heads", str(pasta / "codigo.bundle")], capture_output=True, text=True).stdout
+    heads = subprocess.run(["git", "bundle", "list-heads", str(pasta / "codigo.bundle")], check=True, capture_output=True, text=True).stdout
     assert heads.split() == [commit, "refs/heads/central-pacote"]
     mont = releases.build_dir(_data(env))
     assert not (mont / "pedido.json").exists() and "guardada" in releases.build_state(_data(env))["fase"]
