@@ -408,3 +408,108 @@ def test_banco_antigo_ganha_as_colunas_novas(tmp_path):
     with sf() as db:
         row = db.scalar(select(Client))
         assert row.name == "Antigo" and row.update_policy == "ultima" and row.max_users == 10 and row.suspended is False
+
+
+# ---------------------------------------------------------------- montador (shell) -----------------------------------
+
+
+@pytest.fixture
+def montador(env, tmp_path):
+    """O deploy/montador.sh de verdade, com um repositório git local no lugar do GitHub e um docker de mentira que
+    repassa os comandos ``central ...`` para a CLI real (no banco deste teste)."""
+    import os
+    import shutil
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    if os.geteuid() != 0 or not shutil.which("git") or not shutil.which("flock"):
+        pytest.skip("precisa de root, git e flock")
+    s = env["app"].state.settings
+    raiz = tmp_path / "raiz"
+    (raiz / "deploy").mkdir(parents=True)
+    shutil.copy(Path(__file__).parent.parent / "deploy" / "montador.sh", raiz / "deploy" / "montador.sh")
+    (raiz / ".env").write_text("")
+    Path(s.data_dir).mkdir(parents=True, exist_ok=True)
+    (raiz / "data").symlink_to(s.data_dir)
+    origem = tmp_path / "mcp"
+    git = lambda *a: subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", *a], cwd=origem, check=True, capture_output=True, text=True).stdout.strip()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(origem)], check=True)
+    (origem / "deploy").mkdir()
+    (origem / "deploy" / "Dockerfile").write_text("FROM scratch\n")
+    (origem / "pyproject.toml").write_text('[project]\nname = "mcp-server"\nversion = "0.48.0"\n')
+    git("add", ".")
+    git("commit", "-qm", "v0.48.0")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    (bindir / "docker").write_text(f"""#!/bin/sh
+case "$1" in
+  build) [ -f "$4" ] || exit 1; [ "${{DOCKER_BUILD_RC:-0}}" = 0 ] || {{ echo "ERROR: pip install falhou" >&2; exit 1; }} ;;
+  save) printf 'imagem-de-mentira %s' "$2" ;;
+  image) ;;
+  compose) while [ "$1" != central ]; do shift; done; shift 2; exec {Path(sys.executable).parent / 'central'} "$@" ;;
+esac
+""")
+    os.chmod(bindir / "docker", 0o755)
+
+    def rodar(**extra):
+        e = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}", "CENTRAL_MONTADOR_ORIGEM": str(origem),
+             "CENTRAL_DATABASE_URL": s.database_url, "CENTRAL_SECRET_KEY": s.secret_key, "CENTRAL_DATA_DIR": s.data_dir, **extra}
+        return subprocess.run(["bash", str(raiz / "deploy" / "montador.sh"), "--rodar"], env=e, capture_output=True, text=True, timeout=120)
+
+    return {"rodar": rodar, "git": git, "origem": origem}
+
+
+def test_montador_busca_monta_e_registra(env, montador):
+    import gzip
+    import subprocess
+
+    from central import releases
+    from central.db import Release
+
+    commit = montador["git"]("rev-parse", "HEAD")
+    with env["sf"]() as db:
+        releases.save_github(db, env["vault"], "empresa/mcp", "main", "ghp_segredoSEGREDOsegredo1234")
+        releases.request_build(db, _data(env), "0.48.0", commit, "v0.48.0", "leo")
+        db.commit()
+    r = montador["rodar"]()
+    assert r.returncode == 0, r.stderr + r.stdout
+    with env["sf"]() as db:
+        row = db.scalar(select(Release))
+        assert row.status == "pronta" and row.commit == commit and row.size > 0, row.error
+        man = releases.read_manifest(row.manifest)
+    pasta = releases.packages_dir(_data(env)) / "0.48.0"
+    assert gzip.decompress((pasta / "imagem.tar.gz").read_bytes()) == f"imagem-de-mentira mcpserver:pacote-{commit[:12]}".encode()
+    assert man["imagem"] == f"mcpserver:pacote-{commit[:12]}"
+    # o bundle é um git de verdade: um clone avança até o commit da versão
+    heads = subprocess.run(["git", "bundle", "list-heads", str(pasta / "codigo.bundle")], capture_output=True, text=True).stdout
+    assert heads.split() == [commit, "refs/heads/central-pacote"]
+    mont = releases.build_dir(_data(env))
+    assert not (mont / "pedido.json").exists() and "guardada" in releases.build_state(_data(env))["fase"]
+    assert "ghp_segredo" not in (mont / "log.txt").read_text() and "ghp_segredo" not in (mont / "repo.git" / "config").read_text()
+    # sem pedido, não faz nada
+    assert montador["rodar"]().returncode == 0
+
+
+def test_montador_recusa_commit_de_outra_versao_e_registra_a_falha(env, montador):
+    from central import releases
+    from central.db import Release
+
+    commit = montador["git"]("rev-parse", "HEAD")
+    with env["sf"]() as db:
+        releases.save_github(db, env["vault"], "empresa/mcp", "main", "")
+        releases.request_build(db, _data(env), "0.99.0", commit)  # o pyproject desse commit diz 0.48.0
+        db.commit()
+    montador["rodar"]()
+    with env["sf"]() as db:
+        row = db.scalar(select(Release))
+        assert row.status == "falhou" and "não é da versão 0.99.0" in row.error
+        assert releases.building(db) is None
+        releases.request_build(db, _data(env), "0.48.0", commit)
+        db.commit()
+    montador["rodar"](DOCKER_BUILD_RC="1")
+    with env["sf"]() as db:
+        row = db.scalar(select(Release).where(Release.version == "0.48.0"))
+        assert row.status == "falhou" and "pip install falhou" in row.error
+    assert not (releases.packages_dir(_data(env)) / "0.48.0").exists()
+    assert not (releases.packages_dir(_data(env)) / "0.48.0.montando").exists()

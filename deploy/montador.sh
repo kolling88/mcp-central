@@ -61,7 +61,8 @@ rodar() {
   versao="$(json "$PEDIDO" versao)"; commit="$(json "$PEDIDO" commit)"
   rm -f "$PEDIDO"   # pedido atendido (com sucesso ou não): o vigia do systemd para de disparar
   [[ "$versao" =~ ^[0-9]+(\.[0-9]+){1,3}$ && "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "pedido inválido" >&2; exit 1; }
-  : > "$LOG"
+  : > "$LOG"; FONTE=""
+  trap '[[ -n "${FONTE:-}" ]] && rm -rf "$FONTE"' EXIT
   if montar "$versao" "$commit" >>"$LOG" 2>&1; then
     fase "Versão $versao guardada."
   else
@@ -72,9 +73,9 @@ rodar() {
 }
 
 montar() {
-  local versao="$1" commit="$2" acesso repo ramo token espelho destino fonte imagem
+  local versao="$1" commit="$2" acesso repo ramo token espelho destino imagem
   fase "Buscando o código no GitHub"
-  acesso="$(dc exec -T central central github-acesso)"
+  acesso="$(dc exec -T central central github-acesso)" || { echo "A central não respondeu (o contêiner está no ar?)."; return 1; }
   repo="$(sed -n 1p <<<"$acesso")"; ramo="$(sed -n 2p <<<"$acesso")"; token="$(sed -n 3p <<<"$acesso")"
   [[ -n "$repo" ]] || { echo "Sem repositório configurado na central."; return 1; }
   espelho="$MONT/repo.git"
@@ -89,24 +90,25 @@ montar() {
   git -C "$espelho" show "$commit:pyproject.toml" | grep -qE "^version *= *\"$versao\"" \
     || { echo "O pyproject.toml desse commit não é da versão $versao."; return 1; }
 
-  destino="$DADOS/pacotes/$versao.montando"; rm -rf "$destino"; mkdir -p "$destino"
+  # (dentro de um "if" o bash não para no primeiro erro: cada passo confere o próprio resultado)
+  destino="$DADOS/pacotes/$versao.montando"; rm -rf "$destino"; mkdir -p "$destino" || return 1
   fase "Guardando o código"
-  git -C "$espelho" branch -q -f central-pacote "$commit"
-  git -C "$espelho" bundle create -q "$destino/codigo.bundle" central-pacote
-  git -C "$espelho" bundle verify -q "$destino/codigo.bundle"
+  git -C "$espelho" branch -q -f central-pacote "$commit" || return 1
+  git -C "$espelho" bundle create -q "$destino/codigo.bundle" central-pacote || return 1
+  git -C "$espelho" bundle verify -q "$destino/codigo.bundle" >/dev/null 2>&1 || { echo "O codigo.bundle saiu inválido."; return 1; }
 
   fase "Montando a imagem do MCP Server (a parte demorada)"
-  fonte="$(mktemp -d)"; trap 'rm -rf "$fonte"' RETURN
-  git -C "$espelho" archive "$commit" | tar -x -C "$fonte"
+  FONTE="$(mktemp -d)" || return 1
+  git -C "$espelho" archive "$commit" | tar -x -C "$FONTE" || return 1
   imagem="mcpserver:pacote-${commit:0:12}"
-  docker build -q -f "$fonte/deploy/Dockerfile" -t "$imagem" "$fonte" >/dev/null
+  docker build -q -f "$FONTE/deploy/Dockerfile" -t "$imagem" "$FONTE" >/dev/null || { echo "A montagem da imagem falhou."; return 1; }
   fase "Guardando a imagem"
-  docker save "$imagem" | gzip -6 > "$destino/imagem.tar.gz"
+  docker save "$imagem" | gzip -6 > "$destino/imagem.tar.gz" || { echo "Não deu para guardar a imagem."; return 1; }
   docker image rm "$imagem" >/dev/null 2>&1 || true
 
   fase "Conferindo e assinando o pacote"
   chown -R 10001 "$destino"; chmod -R a+rX "$destino"
-  rm -rf "$DADOS/pacotes/$versao"; mv "$destino" "$DADOS/pacotes/$versao"
+  rm -rf "$DADOS/pacotes/$versao"; mv "$destino" "$DADOS/pacotes/$versao" || return 1
   dc exec -T central central versao-registrar "$versao" "$commit"
 }
 
