@@ -26,7 +26,7 @@ STATUS = {"versao": "0.48.0", "commit": "abc1234def", "usuarios": {"ativos": 7, 
 
 @pytest.fixture
 def env(tmp_path):
-    s = Settings(database_url=f"sqlite:///{tmp_path / 'c.db'}", secret_key="chave-de-teste", https_only=False,
+    s = Settings(database_url=f"sqlite:///{tmp_path / 'c.db'}", secret_key="chave-de-teste", https_only=False, data_dir=str(tmp_path / "dados"),
                  public_url="https://central.exemplo.com.br")
     app = create_app(s)
     with app.state.sf() as db:
@@ -218,3 +218,193 @@ def test_trocar_senha_e_paginas(env, painel):
     assert "não confere" in env["c"].get("/configuracao").text
     painel("/configuracao", {"atual": SENHA, "nova": "outra-senha-forte"})
     assert "Senha trocada" in env["c"].get("/configuracao").text
+
+
+# ---------------------------------------------------------------- versões --------------------------------------------
+
+COMMIT = "a" * 40
+
+
+def _entrar(env):
+    c = env["c"]
+    c.post("/entrar", data={"usuario": "leo", "senha": SENHA, "csrf": _csrf(c.get("/entrar").text)}, follow_redirects=False)
+    return c
+
+
+def _cliente_ativado(env, c):
+    csrf = _csrf(c.get("/configuracao").text)
+    cid, codigo = _novo(lambda url, data=None: c.post(url, data={"csrf": csrf, **(data or {})}, follow_redirects=False), env)
+    return cid, _ativar(env, codigo).json()["token"]
+
+
+def _data(env):
+    return env["app"].state.settings.data_dir
+
+
+def _pacote(env, versao="0.48.0", commit=COMMIT, publicar=True):
+    """Faz o papel do montador: grava os dois arquivos do pacote e registra."""
+    from central import releases
+
+    with env["sf"]() as db:
+        releases.request_build(db, _data(env), versao, commit, "Agente da central", "leo")
+        db.commit()
+    pasta = releases.packages_dir(_data(env)) / versao
+    pasta.mkdir(parents=True)
+    (pasta / "codigo.bundle").write_bytes(b"bundle-" + versao.encode())
+    (pasta / "imagem.tar.gz").write_bytes(b"imagem-" + versao.encode() * 100)
+    (releases.build_dir(_data(env)) / "pedido.json").unlink()
+    with env["sf"]() as db:
+        row = releases.register(db, env["vault"], _data(env), versao, commit)
+        if publicar:
+            releases.set_published(db, row, True, "leo")
+        db.commit()
+    return pasta
+
+
+def test_versao_pedido_registro_e_manifesto_assinado(env):
+    import hashlib
+    import json
+
+    from central import releases
+    from central.db import Release
+
+    c = _entrar(env)
+    html = c.get("/versoes").text
+    assert "Nenhuma versão guardada" in html and "Nenhum repositório configurado" in html
+    csrf = _csrf(html)
+    # GitHub: repositório inválido é recusado; token fica cifrado e não volta para a tela
+    assert "Repositório inválido" in c.post("/configuracao", data={"csrf": csrf, "acao": "github", "repo": "x y"}, follow_redirects=True).text
+    c.post("/configuracao", data={"csrf": csrf, "acao": "github", "repo": "https://github.com/empresa/mcp.git", "ramo": "",
+                                  "token": "ghp_segredo"})
+    with env["sf"]() as db:
+        assert releases.github_config(db, env["vault"]) == {"repo": "empresa/mcp", "ramo": "main", "token": "ghp_segredo"}
+    assert "ghp_segredo" not in c.get("/configuracao").text
+
+    async def falso(repo, ramo, token):
+        assert (repo, ramo, token) == ("empresa/mcp", "main", "ghp_segredo")
+        return {"versao": "0.48.0", "commit": COMMIT, "quando": "2026-12-20T20:00:00Z", "titulo": "Agente da central"}
+
+    env["app"].state.github_latest = falso
+    c.post("/versoes/conferir", data={"csrf": csrf})
+    assert "Buscar e montar a 0.48.0" in c.get("/versoes").text
+    c.post("/versoes/montar", data={"csrf": csrf})
+    pedido = json.loads((releases.build_dir(_data(env)) / "pedido.json").read_text())
+    assert pedido["versao"] == "0.48.0" and pedido["commit"] == COMMIT
+    html = c.get("/versoes").text
+    assert "Montando a versão 0.48.0" in html and 'http-equiv="refresh"' in html
+    assert "Já há uma versão sendo montada" in c.post("/versoes/montar", data={"csrf": csrf}, follow_redirects=True).text
+    # sem os arquivos o registro falha; com eles, o manifesto sai assinado com os SHA-256
+    with env["sf"]() as db, pytest.raises(service.ServiceError, match="Falta o arquivo"):
+        releases.register(db, env["vault"], _data(env), "0.48.0", COMMIT)
+    pasta = releases.packages_dir(_data(env)) / "0.48.0"
+    pasta.mkdir(parents=True)
+    (pasta / "codigo.bundle").write_bytes(b"bundle")
+    (pasta / "imagem.tar.gz").write_bytes(b"imagem" * 1000)
+    with env["sf"]() as db:
+        with pytest.raises(service.ServiceError, match="não pediu"):
+            releases.register(db, env["vault"], _data(env), "0.48.0", "b" * 40)
+        row = releases.register(db, env["vault"], _data(env), "0.48.0", COMMIT)
+        db.commit()
+        man = releases.read_manifest(row.manifest)
+        pub = service.public_key(db, env["vault"])
+    assert man["versao"] == "0.48.0" and man["commit"] == COMMIT and man["ramo"] == "central-pacote"
+    assert {f["nome"]: f["sha256"] for f in man["arquivos"]} == {
+        "codigo.bundle": hashlib.sha256(b"bundle").hexdigest(), "imagem.tar.gz": hashlib.sha256(b"imagem" * 1000).hexdigest()}
+    # a assinatura confere com a chave pública que os clientes recebem
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    _, corpo, assinatura = row.manifest.split(".")
+    Ed25519PublicKey.from_public_bytes(licensing._unb64(pub)).verify(licensing._unb64(assinatura), licensing._unb64(corpo))
+    html = c.get("/versoes").text
+    assert "Guardada, não publicada" in html and "Já guardada" in html
+    with env["sf"]() as db:
+        rid = db.scalar(select(Release.id))
+    c.post("/versoes/publicar", data={"csrf": csrf, "id": rid})
+    assert "Publicada" in c.get("/versoes").text
+    c.post("/versoes/excluir", data={"csrf": csrf, "id": rid})
+    assert not pasta.exists() and "Nenhuma versão guardada" in c.get("/versoes").text
+
+
+def test_montagem_que_falha_aparece_e_libera_a_fila(env):
+    from central import releases
+
+    with env["sf"]() as db:
+        releases.request_build(db, _data(env), "0.48.0", COMMIT)
+        releases.fail(db, "0.48.0", "O GitHub recusou a busca do código")
+        db.commit()
+        assert releases.building(db) is None
+    html = _entrar(env).get("/versoes").text
+    assert "Falhou" in html and "O GitHub recusou" in html
+    _pacote(env)  # pedir de novo a mesma versão funciona
+
+
+def test_cliente_recebe_a_versao_liberada_e_baixa_o_pacote(env):
+    c = _entrar(env)
+    cid, token = _cliente_ativado(env, c)
+    h = {"Authorization": f"Bearer {token}"}
+    contato = lambda versao="0.47.0": env["c"].post("/api/v1/contato", json={"status": {**STATUS, "versao": versao}}, headers=h).json()
+    assert contato()["versao_liberada"] is None
+    _pacote(env, "0.48.0", publicar=False)
+    assert contato()["versao_liberada"] is None  # guardada mas não publicada
+    assert env["c"].get("/api/v1/versoes/0.48.0", headers=h).status_code == 404
+    with env["sf"]() as db:
+        from central import releases
+        from central.db import Release
+
+        releases.set_published(db, db.scalar(select(Release)), True)
+        db.commit()
+    lib = contato()["versao_liberada"]
+    assert lib["versao"] == "0.48.0" and lib["commit"] == COMMIT and lib["tamanho"] > 0
+    assert "0.48.0 disponível" in c.get(f"/clientes/{cid}").text
+    assert contato("0.48.0")["versao_liberada"] is None  # já está nela
+    assert contato("0.49.0")["versao_liberada"] is None  # nunca manda voltar
+    # download: só com o token da instalação
+    assert env["c"].get("/api/v1/versoes/0.48.0").status_code == 401
+    r = env["c"].get("/api/v1/versoes/0.48.0", headers=h)
+    assert r.status_code == 200 and r.json()["manifesto"].startswith("MCPPKG1.")
+    r = env["c"].get("/api/v1/versoes/0.48.0/codigo.bundle", headers=h)
+    assert r.status_code == 200 and r.content == b"bundle-0.48.0"
+    assert env["c"].get("/api/v1/versoes/0.48.0/central.db", headers=h).status_code == 404
+    assert env["c"].get("/api/v1/versoes/0.48.0/..%2f..%2fcentral.db", headers=h).status_code == 404
+    r = env["c"].get("/api/v1/versoes/0.48.0/imagem.tar.gz", headers={**h, "Range": "bytes=0-5"})
+    assert r.status_code == 206 and r.content == b"imagem"
+
+
+def test_politica_de_atualizacao_por_cliente(env):
+    c = _entrar(env)
+    cid, token = _cliente_ativado(env, c)
+    h = {"Authorization": f"Bearer {token}"}
+    _pacote(env, "0.48.0")
+    _pacote(env, "0.49.0", "c" * 40)
+    contato = lambda: env["c"].post("/api/v1/contato", json={"status": {**STATUS, "versao": "0.47.0"}}, headers=h).json()["versao_liberada"]
+    assert contato()["versao"] == "0.49.0"
+    csrf = _csrf(c.get(f"/clientes/{cid}?aba=licenca").text)
+    base = {"csrf": csrf, "usuarios": 10, "validade": 30, "carencia": 15}
+    assert "Escolha uma das versões" in c.post(f"/clientes/{cid}/contrato", data={**base, "atualizacao": "fixa", "versao_fixa": "9.9.9"}, follow_redirects=True).text
+    c.post(f"/clientes/{cid}/contrato", data={**base, "atualizacao": "fixa", "versao_fixa": "0.48.0"})
+    assert contato()["versao"] == "0.48.0"
+    assert "fixado nesta versão" in c.post("/versoes/excluir", data={"csrf": csrf, "id": 1}, follow_redirects=True).text
+    c.post(f"/clientes/{cid}/contrato", data={**base, "atualizacao": "parada"})
+    assert contato() is None
+    c.post(f"/clientes/{cid}/contrato", data={**base, "atualizacao": "ultima"})
+    c.post(f"/clientes/{cid}/suspender", data={"csrf": csrf})
+    assert contato() is None  # suspenso não recebe versão nem baixa pacote
+    assert env["c"].get("/api/v1/versoes/0.49.0", headers=h).status_code == 404
+
+
+def test_banco_antigo_ganha_as_colunas_novas(tmp_path):
+    import sqlite3
+
+    from central.db import make_session_factory
+
+    path = tmp_path / "velho.db"
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE settings (key VARCHAR(80) PRIMARY KEY, value TEXT)")
+    con.execute("CREATE TABLE clients (id INTEGER PRIMARY KEY, name VARCHAR(200))")
+    con.execute("INSERT INTO clients (id, name) VALUES (1, 'Antigo')")
+    con.commit()
+    con.close()
+    sf = make_session_factory(f"sqlite:///{path}")
+    with sf() as db:
+        row = db.scalar(select(Client))
+        assert row.name == "Antigo" and row.update_policy == "ultima" and row.max_users == 10 and row.suspended is False

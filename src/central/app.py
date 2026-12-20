@@ -19,13 +19,13 @@ from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from . import __version__, service
+from . import __version__, releases, service
 from .config import Settings
-from .db import Admin, Client, Event, Heartbeat, aware, log_event, make_session_factory, utcnow
+from .db import Admin, Client, Event, Heartbeat, Release, aware, log_event, make_session_factory, utcnow
 from .passwords import hash_password, password_problem, verify_password
 from .service import ServiceError, Vault
 
@@ -51,7 +51,12 @@ class Throttle:
         self.hits[key].append(time.monotonic())
 
 
-def _local(d: datetime | None, fmt: str = "%d/%m/%Y %H:%M") -> str:
+def _local(d: datetime | str | None, fmt: str = "%d/%m/%Y %H:%M") -> str:
+    if isinstance(d, str):
+        try:
+            d = datetime.fromisoformat(d)
+        except ValueError:
+            return "—"
     d = aware(d)
     return d.astimezone(TZ).strftime(fmt) if d else "—"
 
@@ -164,8 +169,32 @@ def create_app(settings: Settings) -> Starlette:
                 # token trocado (novo código de ativação gerado) ou cliente removido: o agente avisa o admin de lá
                 return JSONResponse({"erro": "Esta instalação não está mais ativada na central."}, status_code=401)
             out = service.contact(db, vault, client, data.get("status"), ip_of(request), settings.history_days)
+            offer = releases.offer(db, client)
             db.commit()
-        return JSONResponse({**out, "intervalo_s": settings.contact_minutes * 60, "versao_liberada": None})
+        return JSONResponse({**out, "intervalo_s": settings.contact_minutes * 60, "versao_liberada": offer})
+
+    async def api_release(request: Request) -> Response:
+        """Manifesto assinado de uma versão, ou um arquivo do pacote. Só para instalação ativada, e só de versão
+        publicada (ou fixada para este cliente)."""
+        auth = request.headers.get("authorization", "")
+        token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        name = request.path_params.get("arquivo", "")
+        with sf() as db:
+            client = service.client_by_token(db, token)
+            if client is None:
+                return JSONResponse({"erro": "Esta instalação não está mais ativada na central."}, status_code=401)
+            row = db.scalar(select(Release).where(Release.version == request.path_params["versao"]))
+            if not releases.may_download(db, client, row):
+                return JSONResponse({"erro": "Esta versão não está liberada para este cliente."}, status_code=404)
+            if not name:
+                return JSONResponse({"manifesto": row.manifest})
+            path = releases.file_path(settings.data_dir, row, name)
+            if path is None:
+                return JSONResponse({"erro": "Arquivo não encontrado no pacote."}, status_code=404)
+            if not request.headers.get("range"):
+                log_event(db, "versao.baixada", f"Baixou {name} da versão {row.version}", client=client)
+                db.commit()
+        return FileResponse(path, media_type="application/octet-stream", headers={"Cache-Control": "no-store"})
 
     async def healthz(request: Request) -> Response:
         return JSONResponse({"ok": True, "versao": __version__})
@@ -265,12 +294,16 @@ def create_app(settings: Settings) -> Starlette:
             since = utcnow() - timedelta(days=30)
             beats = db.execute(select(Heartbeat.at, Heartbeat.disk_pct, Heartbeat.users).where(
                 Heartbeat.client_id == c.id, Heartbeat.at >= since).order_by(Heartbeat.at)).all()
+            target = releases.target_for(db, c)
+            versions = sorted(db.scalars(select(Release.version).where(Release.status == "pronta")),
+                              key=releases.version_key, reverse=True)
         shown = request.session.pop("codigo", None)
         code = shown[1] if shown and shown[0] == c.id else ""
         disk = [(aware(at), p) for at, p, _ in beats if p is not None]
         return render(request, "client.html", c=c, h=service.health(c), events=events, code=code, modules=MODULES,
                       aba=request.query_params.get("aba", "status"), disk=_spark(disk), public_url=settings.public_url,
-                      today=utcnow().date(), code_hours=service.ACTIVATION_HOURS)
+                      today=utcnow().date(), code_hours=service.ACTIVATION_HOURS, target=target, versions=versions,
+                      policies=releases.POLICIES)
 
     def _spark(points: list[tuple[datetime, float]]) -> dict | None:
         """Pontos do gráfico de disco (um por dia, o último de cada dia), já em coordenadas do SVG 300x110."""
@@ -306,6 +339,14 @@ def create_app(settings: Settings) -> Starlette:
             c.modules = [m for m in MODULES if form.get("mod_" + m)]
             c.mode = "arquivo" if form.get("modo") == "arquivo" else "online"
             c.notes = str(form.get("notas", "")).strip()
+            policy = str(form.get("atualizacao", "ultima"))
+            c.update_policy = policy if policy in releases.POLICIES else "ultima"
+            c.pinned_version = str(form.get("versao_fixa", "")).strip() if c.update_policy == "fixa" else ""
+            if c.update_policy == "fixa" and db.scalar(select(Release.id).where(
+                    Release.version == c.pinned_version, Release.status == "pronta")) is None:
+                db.rollback()
+                flash(request, "Escolha uma das versões guardadas na central para fixar.", "erro")
+                return go(f"/clientes/{c.id}?aba=licenca")
             service.license_for(db, vault, c, how="contrato alterado", force=True)
             log_event(db, "contrato.alterado", f"Contrato alterado: {c.max_users or 'sem limite de'} usuários", client=c,
                       actor=actor(request))
@@ -375,9 +416,70 @@ def create_app(settings: Settings) -> Starlette:
                       open_now=open_now, limits=service)
 
     @panel
+    async def releases_page(request: Request) -> Response:
+        with sf() as db:
+            rows = sorted(db.scalars(select(Release)).all(), key=lambda r: releases.version_key(r.version), reverse=True)
+            gh = releases.github_config(db, vault)
+            installed: dict[str, int] = defaultdict(int)
+            for v in db.scalars(select(Client.version).where(Client.version != "")):
+                installed[v] += 1
+            pinned = {v for v in db.scalars(select(Client.pinned_version).where(Client.update_policy == "fixa"))}
+            latest = releases.latest_published(db)
+            seen = releases.last_seen(db)
+            busy = releases.building(db)
+        known = {r.version: r for r in rows}
+        return render(request, "releases.html", rows=rows, gh={**gh, "token": bool(gh["token"])}, installed=installed,
+                      pinned=pinned, latest=latest, seen=seen, seen_row=known.get(seen.get("versao", "")),
+                      busy=busy, state=releases.build_state(settings.data_dir) if busy else {},
+                      installed_total=sum(installed.values()))
+
+    @panel
+    async def releases_action(request: Request) -> Response:
+        action, who = request.path_params["acao"], actor(request)
+        form = await request.form()
+        try:
+            with sf() as db:
+                if action == "conferir":
+                    gh = releases.github_config(db, vault)
+                    if not gh["repo"]:
+                        raise ServiceError("Informe o repositório do GitHub em Configuração.")
+                    releases.remember_seen(db, await (request.app.state.github_latest or releases.github_latest)(gh["repo"], gh["ramo"], gh["token"]))
+                    flash(request, "GitHub conferido.")
+                elif action == "montar":
+                    seen = releases.last_seen(db)
+                    releases.request_build(db, settings.data_dir, seen.get("versao", ""), seen.get("commit", ""),
+                                           seen.get("titulo", ""), who)
+                    flash(request, f"Montagem da versão {seen.get('versao')} pedida. Leva alguns minutos; a página mostra o andamento.")
+                else:
+                    row = db.get(Release, int(form.get("id") or 0))
+                    if row is None:
+                        raise ServiceError("Versão não encontrada.")
+                    if action in ("publicar", "retirar"):
+                        releases.set_published(db, row, action == "publicar", who)
+                        flash(request, f"Versão {row.version} publicada: os clientes na política \"última versão\" passam a vê-la no próximo contato."
+                              if action == "publicar" else f"Versão {row.version} retirada: nenhum cliente novo é avisado dela.")
+                    elif action == "excluir":
+                        releases.remove(db, settings.data_dir, row, who)
+                        flash(request, "Versão excluída da central.")
+                db.commit()
+        except (ServiceError, ValueError) as e:
+            flash(request, str(e) or "Pedido inválido.", "erro")
+        return go("/versoes")
+
+    @panel
     async def settings_page(request: Request) -> Response:
         if request.method == "POST":
             form = await request.form()
+            if form.get("acao") == "github":
+                try:
+                    with sf() as db:
+                        releases.save_github(db, vault, str(form.get("repo", "")), str(form.get("ramo", "")),
+                                             str(form.get("token", "")), actor(request))
+                        db.commit()
+                    flash(request, "GitHub salvo.")
+                except ServiceError as e:
+                    flash(request, str(e), "erro")
+                return go("/configuracao")
             new = str(form.get("nova", ""))
             with sf() as db:
                 row = db.scalar(select(Admin).where(Admin.username == actor(request)))
@@ -394,12 +496,15 @@ def create_app(settings: Settings) -> Starlette:
         with sf() as db:
             pub = service.public_key(db, vault)
             admins = db.scalars(select(Admin).order_by(Admin.username)).all()
-        return render(request, "settings.html", public_key=pub, fingerprint=service.fingerprint(pub), admins=admins,
+            gh = releases.github_config(db, vault)
+        return render(request, "settings.html", gh={**gh, "token": bool(gh["token"])}, public_key=pub, fingerprint=service.fingerprint(pub), admins=admins,
                       s=settings, limits=service)
 
     routes = [
         Route("/api/v1/ativar", api_activate, methods=["POST"]),
         Route("/api/v1/contato", api_contact, methods=["POST"]),
+        Route("/api/v1/versoes/{versao:str}", api_release),
+        Route("/api/v1/versoes/{versao:str}/{arquivo:str}", api_release),
         Route("/saude", healthz),
         Route("/entrar", login, methods=["GET", "POST"]),
         Route("/sair", logout, methods=["POST"]),
@@ -409,6 +514,8 @@ def create_app(settings: Settings) -> Starlette:
         Route("/clientes/{id:int}/contrato", client_contract, methods=["POST"]),
         Route("/clientes/{id:int}/{acao:str}", client_action, methods=["POST"]),
         Route("/licencas", licenses_page),
+        Route("/versoes", releases_page),
+        Route("/versoes/{acao:str}", releases_action, methods=["POST"]),
         Route("/incidentes", events_page),
         Route("/configuracao", settings_page, methods=["GET", "POST"]),
         Mount("/static", StaticFiles(directory=HERE / "static"), name="static"),
@@ -418,4 +525,5 @@ def create_app(settings: Settings) -> Starlette:
         SessionMiddleware, secret_key=session_secret, session_cookie="central", https_only=settings.https_only,
         same_site="lax", max_age=12 * 3600)])
     app.state.sf, app.state.vault, app.state.settings = sf, vault, settings
+    app.state.github_latest = None  # os testes trocam a consulta ao GitHub por uma de mentira
     return app

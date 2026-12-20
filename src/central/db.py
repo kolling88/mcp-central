@@ -6,7 +6,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import JSON, Boolean, Date, DateTime, ForeignKey, Integer, String, Text, create_engine, event
+from sqlalchemy import JSON, Boolean, Date, DateTime, ForeignKey, Integer, String, Text, create_engine, event, inspect
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
 
 
@@ -58,6 +58,9 @@ class Client(Base):
     contract_until: Mapped[date | None] = mapped_column(Date, nullable=True)  # vazio = renova enquanto não suspender
     suspended: Mapped[bool] = mapped_column(Boolean, default=False)
     mode: Mapped[str] = mapped_column(String(20), default="online")  # online | arquivo
+    # atualização: ultima (última versão publicada) | fixa (pinned_version) | parada
+    update_policy: Mapped[str] = mapped_column(String(20), default="ultima")
+    pinned_version: Mapped[str] = mapped_column(String(40), default="")
     # ligação com o servidor do cliente
     install_id: Mapped[str] = mapped_column(String(40), default="", index=True)
     token_hash: Mapped[str] = mapped_column(String(80), default="", index=True)
@@ -107,6 +110,40 @@ class Event(Base):
     client: Mapped[Client | None] = relationship(back_populates="events")
 
 
+class Release(Base):
+    """Uma versão do MCP Server guardada na central (ver central.releases)."""
+
+    __tablename__ = "releases"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    version: Mapped[str] = mapped_column(String(40), unique=True)
+    commit: Mapped[str] = mapped_column(String(40), default="")
+    title: Mapped[str] = mapped_column(String(200), default="")
+    status: Mapped[str] = mapped_column(String(20), default="pedido")  # pedido | montando | pronta | falhou
+    published: Mapped[bool] = mapped_column(Boolean, default=False)
+    error: Mapped[str] = mapped_column(Text, default="")
+    size: Mapped[int] = mapped_column(Integer, default=0)
+    files: Mapped[list] = mapped_column(JSON, default=list)
+    manifest: Mapped[str] = mapped_column(Text, default="")
+    created_by: Mapped[str] = mapped_column(String(80), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    ready_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+def _add_missing_columns(engine) -> None:
+    """A central não tem migrações: coluna nova com valor padrão entra por aqui em banco que já existe."""
+    insp = inspect(engine)
+    with engine.begin() as conn:
+        for table in Base.metadata.sorted_tables:
+            have = {c["name"] for c in insp.get_columns(table.name)}
+            for col in table.columns:
+                if col.name not in have:
+                    default = col.default.arg if col.default is not None and not callable(col.default.arg) else None
+                    sql = f'ALTER TABLE "{table.name}" ADD COLUMN "{col.name}" {col.type.compile(engine.dialect)}'
+                    if default is not None:
+                        sql += " DEFAULT " + (str(int(default)) if isinstance(default, bool | int) else "'" + str(default).replace("'", "''") + "'")
+                    conn.exec_driver_sql(sql)
+
+
 def make_session_factory(url: str) -> sessionmaker:
     if url.startswith("sqlite:///") and ":memory:" not in url:
         Path(url.removeprefix("sqlite:///")).parent.mkdir(parents=True, exist_ok=True)
@@ -119,6 +156,7 @@ def make_session_factory(url: str) -> sessionmaker:
             cur.execute("PRAGMA journal_mode=WAL")
             cur.close()
     Base.metadata.create_all(engine)
+    _add_missing_columns(engine)
     return sessionmaker(engine, expire_on_commit=False)
 
 

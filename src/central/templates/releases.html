@@ -1,0 +1,36 @@
+{% extends "base.html" %}{% import "_m.html" as m %}{% block title %}Versões{% endblock %}
+{% block head %}{% if busy %}<meta http-equiv="refresh" content="8">{% endif %}{% endblock %}
+{% block content %}
+<div class="head"><div><h1>Versões</h1><p>A central busca cada versão do MCP Server no GitHub, monta o pacote e guarda. O servidor do cliente baixa daqui: não precisa de acesso ao repositório.</p></div></div>
+<div class="tiles"><div class="tile"><div class="k">Publicada para os clientes</div><div class="v num">{{ latest.version if latest else '—' }}</div><div class="s">{{ 'a mais nova entre as publicadas' if latest else 'nenhuma versão publicada' }}</div></div>
+  <div class="tile"><div class="k">Versões guardadas</div><div class="v num">{{ rows | selectattr('status', 'equalto', 'pronta') | list | length }}</div><div class="s">{{ (rows | sum(attribute='size') / 1048576) | round | int }} MB em disco</div></div>
+  <div class="tile"><div class="k">Clientes na versão publicada</div><div class="v num">{{ installed.get(latest.version, 0) if latest else 0 }} <span class="muted" style="font-size:14px;font-weight:400">de {{ installed_total }}</span></div><div class="s">entre os que já fizeram contato</div></div></div>
+
+<div class="card"><div class="card-head"><div><h2>GitHub</h2><p>{% if gh.repo %}<span class="mono">{{ gh.repo }}</span>, ramo <span class="mono">{{ gh.ramo }}</span>{% if not gh.token %} · sem token (só funciona com repositório público){% endif %}{% else %}Nenhum repositório configurado.{% endif %} <a href="/configuracao#github">Configurar</a></p></div>
+    <form method="post" action="/versoes/conferir">{{ csrf }}<button class="btn" {{ 'disabled' if not gh.repo }}>Conferir GitHub</button></form></div>
+  {% if seen.versao %}<div class="card-body"><dl class="kv">
+    <dt>Versão no GitHub</dt><dd><b class="num">{{ seen.versao }}</b> <span class="mono small muted">{{ seen.commit[:7] }}</span>{% if seen.titulo %}<div class="small muted">{{ seen.titulo }}</div>{% endif %}</dd>
+    <dt>Conferido em</dt><dd>{{ seen.conferido_em | local }}</dd>
+    <dt>Na central</dt><dd>{% if seen_row and seen_row.status == 'pronta' and seen_row.commit == seen.commit %}{{ m.pill('ok', 'Já guardada') }}
+      {% elif busy %}{{ m.pill('info', 'Montando a ' ~ busy.version) }}
+      {% elif seen_row and seen_row.status == 'pronta' %}{{ m.pill('warn', 'Mesmo número, outro commit') }}<div class="small muted">O repositório mudou sem subir o número da versão. Para guardar de novo, exclua a {{ seen.versao }} abaixo.</div>
+      {% else %}<form method="post" action="/versoes/montar" class="inline">{{ csrf }}<button class="btn primary">Buscar e montar a {{ seen.versao }}</button></form>{% endif %}</dd></dl></div>{% endif %}
+</div>
+
+{% if busy %}<div class="card" style="border-color:var(--info-line)"><div class="card-head"><div><h2>Montando a versão {{ busy.version }}</h2><p>{{ state.fase or 'Esperando o montador do servidor começar.' }}{% if state.em %} · desde {{ state.em | local('%H:%M') }}{% endif %}</p></div>{{ m.pill('info', 'Em andamento') }}</div>
+  {% if state.log %}<div class="card-body"><pre class="log">{{ state.log }}</pre></div>{% endif %}
+  {% if not state %}<div class="card-body small muted">Se ficar parado aqui por mais de um minuto, o montador não está instalado neste servidor: rode <span class="mono">sudo ./instalar.sh</span> na pasta da central.</div>{% endif %}</div>{% endif %}
+
+<div class="card"><div class="card-head"><div><h2>Versões guardadas</h2><p>Publicar avisa os clientes que seguem a última versão. Cada cliente atualiza quando o administrador dele clicar em Atualizar.</p></div></div>
+  <div class="scroll"><table><thead><tr><th>Versão</th><th>Situação</th><th>Guardada em</th><th>Tamanho</th><th>Clientes nela</th><th></th></tr></thead><tbody>
+  {% for r in rows %}<tr><td><b class="num">{{ r.version }}</b> <span class="mono small muted">{{ r.commit[:7] }}</span>{% if r.title %}<div class="small muted">{{ r.title }}</div>{% endif %}</td>
+    <td>{% if r.status == 'pronta' %}{{ m.pill('ok', 'Publicada') if r.published else m.pill('off', 'Guardada, não publicada') }}{% if r.version in pinned %} <span class="tag">fixada em cliente</span>{% endif %}
+      {% elif r.status == 'falhou' %}{{ m.pill('bad', 'Falhou') }}<div class="small muted" style="max-width:420px;overflow-wrap:anywhere">{{ r.error }}</div>{% else %}{{ m.pill('info', 'Montando') }}{% endif %}</td>
+    <td class="small">{{ r.ready_at | local }}{% if r.created_by %}<div class="muted">por {{ r.created_by }}</div>{% endif %}</td>
+    <td class="num">{{ ((r.size / 1048576) | round | int ~ ' MB') if r.size else '—' }}</td>
+    <td class="num">{{ installed.get(r.version, 0) }}</td>
+    <td class="r">{% if r.status == 'pronta' %}<form method="post" action="/versoes/{{ 'retirar' if r.published else 'publicar' }}" class="inline">{{ csrf }}<input type="hidden" name="id" value="{{ r.id }}"><button class="btn sm {{ '' if r.published else 'primary' }}">{{ 'Retirar' if r.published else 'Publicar' }}</button></form>{% endif %}
+      {% if r.status in ('pronta', 'falhou') %}<form method="post" action="/versoes/excluir" class="inline" onsubmit="return confirm('Excluir a versão {{ r.version }} da central?')">{{ csrf }}<input type="hidden" name="id" value="{{ r.id }}"><button class="btn sm">Excluir</button></form>{% endif %}</td></tr>
+  {% else %}<tr><td colspan="6" class="muted">Nenhuma versão guardada ainda. Confira o GitHub e monte a primeira.</td></tr>{% endfor %}</tbody></table></div></div>
+<div class="note"><b>Como a atualização chega ao cliente.</b> No contato seguinte, o servidor do cliente fica sabendo da versão liberada para ele e mostra o aviso no menu Atualização. Ao clicar em Atualizar, ele baixa o pacote desta central, confere a assinatura e o conteúdo, faz o backup e troca a versão. Se algo falhar, volta sozinho para a anterior.</div>
+{% endblock %}

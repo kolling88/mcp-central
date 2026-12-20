@@ -22,6 +22,8 @@
       <label class="f">Validade de cada licença (dias)<input id="validade" name="validade" type="number" min="1" max="366" value="{{ c.renew_days }}"><small>Renovada a cada contato do agente</small></label>
       <label class="f">Carência offline (dias)<input id="carencia" name="carencia" type="number" min="0" max="90" value="{{ c.grace_days }}"></label>
       <label class="f">Como se comunica<select id="modo" name="modo"><option value="online" {{ 'selected' if c.mode == 'online' }}>Online</option><option value="arquivo" {{ 'selected' if c.mode == 'arquivo' }}>Por arquivo</option></select></label>
+      <label class="f">Atualização<select id="atualizacao" name="atualizacao">{% for k, t in policies.items() %}<option value="{{ k }}" {{ 'selected' if c.update_policy == k }}>{{ t }}</option>{% endfor %}</select><small>O que a central libera para este cliente</small></label>
+      <label class="f">Versão fixa<select id="versao_fixa" name="versao_fixa"><option value="">—</option>{% for v in versions %}<option {{ 'selected' if c.pinned_version == v }}>{{ v }}</option>{% endfor %}</select><small>Só vale com "Versão fixa"</small></label>
       <label class="f">Cidade<input id="cidade" name="cidade" value="{{ c.city }}" maxlength="120"></label>
       <label class="f">ERP ou sistema<input id="erp" name="erp" value="{{ c.erp }}" maxlength="120"></label></div>
       <div><div style="font-weight:500;margin-bottom:6px">Módulos</div>{% for mod in modules %}<label class="check"><input type="checkbox" id="mod-{{ loop.index }}" name="mod_{{ mod }}" {{ 'checked' if mod in (c.modules or []) }}> {{ mod }}</label>{% endfor %}
@@ -65,6 +67,7 @@
     {% if st.get('memoria_pct') is not none %}<div><span>Memória</span>{{ m.meter(st.memoria_pct, (st.memoria_pct | round | int) ~ '%', 'bad' if st.memoria_pct >= 92 else 'warn' if st.memoria_pct >= 80 else '') }}</div>{% endif %}
     {% if st.get('carga_pct') is not none %}<div><span>Processador</span>{{ m.meter(st.carga_pct, (st.carga_pct | round | int) ~ '%', 'bad' if st.carga_pct >= 92 else 'warn' if st.carga_pct >= 80 else '') }}</div>{% endif %}
     <div><span>Versão</span><span class="num">{{ c.version or '—' }}{% if st.get('commit') %} <span class="muted small mono">{{ st.commit[:7] }}</span>{% endif %}</span></div>
+    <div><span>Versão liberada</span><span>{% if c.update_policy == 'parada' %}{{ m.pill('off', 'Não atualizar') }}{% elif not target %}<span class="muted small">nenhuma publicada</span>{% elif target.version == c.version %}{{ m.pill('ok', 'Em dia') }}{% else %}{{ m.pill('warn', target.version ~ ' disponível') }}{% endif %}</span></div>
     {% if st.get('atualizado_em') %}<div><span>Atualizado em</span><span class="small">{{ st.atualizado_em[:10].split('-') | reverse | join('/') }}</span></div>{% endif %}</div></div>
   <div class="card"><div class="card-head"><h2>Serviços</h2></div><div class="card-body rows">
     {% for s in st.get('servicos', []) %}<div><span>{{ s.nome }}{% if s.detalhe %}<div class="small muted">{{ s.detalhe }}</div>{% endif %}</span>{{ m.pill('ok', 'No ar') if s.ok else m.pill('off', 'Sem dado') if s.ok is none else m.pill('bad', 'Fora') }}</div>

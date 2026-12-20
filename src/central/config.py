@@ -9,6 +9,8 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_prefix="CENTRAL_", extra="ignore")
 
     database_url: str = "sqlite:///data/central.db"
+    # pasta de dados: os pacotes das versões (pacotes/) e a conversa com o montador (montagem/) ficam aqui
+    data_dir: str = "data"
     # chave mestra: cifra a chave que assina as licenças. Sem ela a central não sobe fora do modo de teste.
     secret_key: str = ""
     # endereço pelo qual os servidores dos clientes chegam à central (aparece nas instruções de ativação)

@@ -13,6 +13,12 @@
     <dt>Chave pública</dt><dd class="mono" style="user-select:all">{{ public_key }}</dd></dl>
     <p class="small muted">A parte privada fica cifrada no banco da central com a CENTRAL_SECRET_KEY. Guarde uma cópia do banco e do .env fora do servidor: sem os dois não é possível emitir licenças que os clientes aceitem.</p>
     <p class="small muted">O servidor de cada cliente recebe a chave pública na ativação. Para cliente por arquivo, ela vai em MCPSERVER_LICENSE_PUBLIC_KEYS no .env dele.</p></div></div>
+  <form class="card" id="github" method="post" action="/configuracao">{{ csrf }}<input type="hidden" name="acao" value="github">
+    <div class="card-head"><div><h2>GitHub das versões</h2><p>De onde a central busca o código do MCP Server. Só a central usa o token; ele nunca vai para os clientes.</p></div></div><div class="card-body stack">
+    <label class="f">Repositório<input id="gh-repo" name="repo" value="{{ gh.repo }}" placeholder="dono/nome" class="mono"></label>
+    <label class="f">Ramo<input id="gh-ramo" name="ramo" value="{{ gh.ramo }}" class="mono"></label>
+    <label class="f">Token somente leitura<input id="gh-token" name="token" type="password" autocomplete="off" placeholder="{{ 'guardado (deixe vazio para manter)' if gh.token else 'cole o token' }}"><small>Fica cifrado no banco da central.</small></label>
+    <div><button class="btn primary">Salvar</button></div></div></form>
   <div class="card"><div class="card-head"><h2>O que o agente envia</h2></div><div class="card-body small stack">
     <p>Versão instalada, usuários cadastrados (só a contagem), disco, memória, processador, serviços no ar, se cada conexão de banco responde, data do último backup e avisos do próprio servidor.</p>
     <p><b>Nunca envia:</b> dados dos bancos do cliente, conversas do chat, nomes de usuários, senhas ou chaves de IA.</p></div></div>

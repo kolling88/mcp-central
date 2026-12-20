@@ -10,6 +10,7 @@ services:
     env_file: ../.env
     environment:
       CENTRAL_DATABASE_URL: sqlite:////data/central.db
+      CENTRAL_DATA_DIR: /data
       CENTRAL_TRUSTED_PROXIES: "*"
     volumes:
       - ../data:/data
