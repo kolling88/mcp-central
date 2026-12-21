@@ -227,7 +227,10 @@ def test_trocar_senha_e_paginas(env, painel):
     painel("/senha", {"atual": SENHA, "nova": "outra-senha-forte", "confirma": "outra-senha-fortE"})
     assert "não são iguais" in c.get("/senha").text
     painel("/senha", {"atual": SENHA, "nova": "curta", "confirma": "curta"})
-    assert "pelo menos 10" in c.get("/senha").text
+    assert "pelo menos 8" in c.get("/senha").text
+    assert 'minlength="8"' in c.get("/senha").text
+    painel("/senha", {"atual": SENHA, "nova": "sete-xx", "confirma": "sete-xx"})
+    assert "pelo menos 8" in c.get("/senha").text
     painel("/senha", {"atual": SENHA, "nova": SENHA, "confirma": SENHA})
     assert "igual à atual" in c.get("/senha").text
     painel("/senha", {"atual": SENHA, "nova": "outra-senha-forte", "confirma": "outra-senha-forte"})

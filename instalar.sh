@@ -48,7 +48,7 @@ if [[ -n "${CENTRAL_ADMIN:-}" && -n "${CENTRAL_SENHA:-}" ]]; then
 elif [[ -t 0 ]]; then
   read -rp "  Login do administrador da central (vazio = não criar agora): " ADMIN
   if [[ -n "$ADMIN" ]]; then
-    read -rsp "  Senha (10 caracteres ou mais): " SENHA; echo
+    read -rsp "  Senha (8 caracteres ou mais): " SENHA; echo
     printf '%s\n' "$SENHA" | dc exec -T central central criar-admin "$ADMIN" --senha-stdin
   fi
 fi

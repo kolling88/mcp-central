@@ -29,6 +29,6 @@ def verify_password(password: str, stored: str) -> bool:
 
 
 def password_problem(password: str) -> str | None:
-    if len(password) < 10:
-        return "A senha precisa ter pelo menos 10 caracteres."
+    if len(password) < 8:
+        return "A senha precisa ter pelo menos 8 caracteres."
     return None
