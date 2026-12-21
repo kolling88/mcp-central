@@ -26,6 +26,18 @@ if [[ -n "$COPIA" ]]; then
   fi
 fi
 if [[ "${1:-}" == --agendar ]]; then
+  # Debian mínimo vem sem o cron: sem ele o arquivo em /etc/cron.d nunca roda.
+  if ! command -v cron >/dev/null 2>&1 && [[ ! -x /usr/sbin/cron ]]; then
+    if command -v apt-get >/dev/null 2>&1; then
+      DEBIAN_FRONTEND=noninteractive apt-get install -y cron >/dev/null 2>&1 || true
+    fi
+  fi
+  if [[ -x /usr/sbin/cron ]] || command -v cron >/dev/null 2>&1; then
+    systemctl enable --now cron >/dev/null 2>&1 || true
+  else
+    echo "  ! o cron não está instalado: instale (apt install cron) e rode ./backup.sh --agendar" >&2
+    exit 1
+  fi
   printf 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n40 2 * * * root %s/backup.sh >> %s/backups/backup.log 2>&1\n' "$(pwd)" "$(pwd)" > /etc/cron.d/mcp-central-backup
   chmod 644 /etc/cron.d/mcp-central-backup
   echo "  ✓ backup diário agendado (02:40)"
