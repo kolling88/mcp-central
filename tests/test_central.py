@@ -218,10 +218,33 @@ def test_trocar_senha_e_paginas(env, painel):
     for url in ("/", "/clientes", "/licencas", "/incidentes", "/configuracao"):
         assert env["c"].get(url).status_code == 200, url
     assert "https://central.exemplo.com.br" in env["c"].get("/configuracao").text
-    painel("/configuracao", {"atual": "errada", "nova": "outra-senha-forte"})
-    assert "não confere" in env["c"].get("/configuracao").text
-    painel("/configuracao", {"atual": SENHA, "nova": "outra-senha-forte"})
-    assert "Senha trocada" in env["c"].get("/configuracao").text
+    c = env["c"]
+    assert 'href="/senha"' in c.get("/configuracao").text
+    pagina = c.get("/senha").text
+    assert all(f'name="{campo}"' in pagina for campo in ("atual", "nova", "confirma"))
+    painel("/senha", {"atual": "errada", "nova": "outra-senha-forte", "confirma": "outra-senha-forte"})
+    assert "não confere" in c.get("/senha").text
+    painel("/senha", {"atual": SENHA, "nova": "outra-senha-forte", "confirma": "outra-senha-fortE"})
+    assert "não são iguais" in c.get("/senha").text
+    painel("/senha", {"atual": SENHA, "nova": "curta", "confirma": "curta"})
+    assert "pelo menos 10" in c.get("/senha").text
+    painel("/senha", {"atual": SENHA, "nova": SENHA, "confirma": SENHA})
+    assert "igual à atual" in c.get("/senha").text
+    painel("/senha", {"atual": SENHA, "nova": "outra-senha-forte", "confirma": "outra-senha-forte"})
+    assert "Senha trocada" in c.get("/senha").text
+    # a senha antiga para de valer e a nova entra
+    c.post("/sair", data={"csrf": _csrf(c.get("/senha").text)})
+    r = c.post("/entrar", data={"usuario": "leo", "senha": SENHA, "csrf": _csrf(c.get("/entrar").text)}, follow_redirects=False)
+    assert r.headers["location"] == "/entrar"
+    r = c.post("/entrar", data={"usuario": "leo", "senha": "outra-senha-forte", "csrf": _csrf(c.get("/entrar").text)}, follow_redirects=False)
+    assert r.headers["location"] == "/"
+
+
+def test_senha_exige_login(env):
+    from starlette.testclient import TestClient
+
+    anon = TestClient(env["c"].app)
+    assert anon.get("/senha", follow_redirects=False).headers["location"] == "/entrar"
 
 
 # ---------------------------------------------------------------- versões --------------------------------------------
@@ -628,3 +651,31 @@ def test_arquivos_do_pacote_para_cliente_sem_internet(env):
     assert c.get("/versoes/1/central.db").status_code == 404
     env["c"].post("/sair", data={"csrf": _csrf(html)})
     assert env["c"].get("/versoes/1/codigo.bundle", follow_redirects=False).status_code == 303
+
+
+def test_imagem_instala_tudo_que_o_codigo_importa():
+    """A imagem instala só `dependencies` (sem o extra dev): todo pacote de fora importado em src tem de estar lá.
+
+    O Conferir GitHub dava erro 500 em produção porque o httpx2 estava só no extra dev.
+    """
+    import ast
+    import sys
+    import tomllib
+    from pathlib import Path
+
+    raiz = Path(__file__).resolve().parent.parent
+    deps = tomllib.loads((raiz / "pyproject.toml").read_text())["project"]["dependencies"]
+    instalados = {re.split(r"[\[<>=!~ ]", d, maxsplit=1)[0].lower().replace("-", "_") for d in deps}
+    nomes = {"multipart": "python_multipart", "pydantic": "pydantic_settings"}
+    faltando = set()
+    for arq in (raiz / "src" / "central").rglob("*.py"):
+        for no in ast.walk(ast.parse(arq.read_text())):
+            mods = [a.name for a in no.names] if isinstance(no, ast.Import) else \
+                [no.module] if isinstance(no, ast.ImportFrom) and no.level == 0 and no.module else []
+            for m in mods:
+                topo = m.split(".")[0]
+                if topo in sys.stdlib_module_names or topo == "central":
+                    continue
+                if nomes.get(topo, topo).lower() not in instalados:
+                    faltando.add(topo)
+    assert not faltando, f"faltam em dependencies: {sorted(faltando)}"

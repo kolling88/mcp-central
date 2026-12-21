@@ -1,6 +1,6 @@
 [project]
 name = "mcp-central"
-version = "0.3.0"
+version = "0.3.1"
 description = "Central de licenciamento e acompanhamento dos servidores MCP Server instalados nos clientes"
 requires-python = ">=3.12"
 dependencies = [
@@ -12,10 +12,12 @@ dependencies = [
     "itsdangerous>=2.1",
     "python-multipart>=0.0.9",
     "cryptography>=42",
+    "httpx2>=2.13",
+    "markupsafe>=2.1",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.6", "httpx2>=2.13"]
+dev = ["pytest>=8", "ruff>=0.6"]
 
 [project.scripts]
 central = "central.cli:main"

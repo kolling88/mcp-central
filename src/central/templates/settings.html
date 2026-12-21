@@ -49,10 +49,7 @@
   <div class="card"><div class="card-head"><h2>O que o agente envia</h2></div><div class="card-body small stack">
     <p>Versão instalada, usuários cadastrados (só a contagem), disco, memória, processador, serviços no ar, se cada conexão de banco responde, data do último backup e avisos do próprio servidor.</p>
     <p><b>Nunca envia:</b> dados dos bancos do cliente, conversas do chat, nomes de usuários, senhas ou chaves de IA.</p></div></div>
-  <form class="card" method="post" action="/configuracao">{{ csrf }}<div class="card-head"><h2>Trocar a minha senha</h2></div><div class="card-body stack">
-    <label class="f">Senha atual<input id="atual" name="atual" type="password" autocomplete="current-password" required></label>
-    <label class="f">Senha nova<input id="nova" name="nova" type="password" autocomplete="new-password" required minlength="10"><small>Pelo menos 10 caracteres</small></label>
-    <div><button class="btn primary">Trocar senha</button></div></div></form>
+  <div class="card"><div class="card-head"><h2>Minha senha</h2></div><div class="card-body stack"><p class="small muted">Cada administrador troca a própria senha.</p><div><a class="btn" href="/senha">Trocar a minha senha</a></div></div></div>
 </div>
 <div class="card"><div class="card-head"><div><h2>Administradores da central</h2><p>Novas contas são criadas no servidor, com <span class="mono">central criar-admin</span>.</p></div></div>
   <div class="scroll"><table><thead><tr><th>Login</th><th>Último acesso</th></tr></thead><tbody>{% for a in admins %}<tr><td>{{ a.username }}</td><td>{{ a.last_login_at | local }}</td></tr>{% endfor %}</tbody></table></div></div>

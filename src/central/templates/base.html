@@ -29,6 +29,7 @@
       {{ nav('/configuracao', 'configuracao', 'Configuração') }}
     </nav>
     <div class="side-foot">{{ admin }} · versão {{ version }}<br>
+      <a href="/senha" {% if path == '/senha' %}aria-current="page"{% endif %}>Trocar senha</a> ·
       <form method="post" action="/sair" class="inline">{{ csrf }}<button class="linkbtn">Sair</button></form></div>
   </aside>
   <div class="main">

@@ -499,6 +499,34 @@ def create_app(settings: Settings) -> Starlette:
         return go("/versoes")
 
     @panel
+    async def password_page(request: Request) -> Response:
+        """O administrador logado troca a própria senha: senha atual, a nova e a nova de novo."""
+        if request.method == "POST":
+            form = await request.form()
+            new, ip = str(form.get("nova", "")), ip_of(request)
+            if login_throttle.blocked(ip):
+                flash(request, "Muitas tentativas. Espere 10 minutos.", "erro")
+                return go("/senha")
+            with sf() as db:
+                row = db.scalar(select(Admin).where(Admin.username == actor(request)))
+                if row is None or not verify_password(str(form.get("atual", "")), row.password_hash):
+                    login_throttle.hit(ip)
+                    flash(request, "A senha atual não confere.", "erro")
+                elif new != str(form.get("confirma", "")):
+                    flash(request, "A senha nova e a confirmação não são iguais.", "erro")
+                elif password_problem(new):
+                    flash(request, password_problem(new), "erro")
+                elif verify_password(new, row.password_hash):
+                    flash(request, "A senha nova é igual à atual. Escolha outra.", "erro")
+                else:
+                    row.password_hash = hash_password(new)
+                    log_event(db, "conta.senha", "Senha da central trocada", actor=row.username)
+                    db.commit()
+                    flash(request, "Senha trocada. Use a senha nova no próximo acesso.")
+            return go("/senha")
+        return render(request, "password.html")
+
+    @panel
     async def settings_page(request: Request) -> Response:
         if request.method == "POST":
             form = await request.form()
@@ -530,18 +558,6 @@ def create_app(settings: Settings) -> Starlette:
                 except ServiceError as e:
                     flash(request, str(e), "erro")
                 return go("/configuracao")
-            new = str(form.get("nova", ""))
-            with sf() as db:
-                row = db.scalar(select(Admin).where(Admin.username == actor(request)))
-                if row is None or not verify_password(str(form.get("atual", "")), row.password_hash):
-                    flash(request, "A senha atual não confere.", "erro")
-                elif password_problem(new):
-                    flash(request, password_problem(new), "erro")
-                else:
-                    row.password_hash = hash_password(new)
-                    log_event(db, "conta.senha", "Senha da central trocada", actor=row.username)
-                    db.commit()
-                    flash(request, "Senha trocada.")
             return go("/configuracao")
         with sf() as db:
             pub = service.public_key(db, vault)
@@ -571,6 +587,7 @@ def create_app(settings: Settings) -> Starlette:
         Route("/versoes/{acao:str}", releases_action, methods=["POST"]),
         Route("/incidentes", events_page),
         Route("/configuracao", settings_page, methods=["GET", "POST"]),
+        Route("/senha", password_page, methods=["GET", "POST"]),
         Mount("/static", StaticFiles(directory=HERE / "static"), name="static"),
     ]
     @contextlib.asynccontextmanager
