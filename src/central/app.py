@@ -24,7 +24,7 @@ from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainT
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from . import __version__, alerts, licensing, releases, service
+from . import __version__, alerts, hostinfo, licensing, releases, service
 from .config import Settings
 from .db import Admin, Client, Event, Heartbeat, Release, aware, log_event, make_session_factory, utcnow
 from .passwords import hash_password, password_problem, verify_password
@@ -76,6 +76,31 @@ def _ago(d: datetime | None) -> str:
     return f"há {s // 86400} dias"
 
 
+def _size(n: float | None) -> str:
+    """Tamanho para gente ler: 1,5 GB, 320 MB."""
+    if n is None:
+        return "—"
+    n = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return (f"{n:.0f} {unit}" if unit in ("B", "KB", "MB") or n >= 100 else f"{n:.1f} {unit}").replace(".", ",")
+        n /= 1024
+    return "—"
+
+
+def _span(seconds: float | None) -> str:
+    """Há quanto tempo: 3 dias e 4 h, 2 h e 10 min, 40 s."""
+    if seconds is None:
+        return "—"
+    s = int(seconds)
+    d, h, m = s // 86400, s % 86400 // 3600, s % 3600 // 60
+    if d:
+        return f"{d} dia{'s' if d > 1 else ''} e {h} h"
+    if h:
+        return f"{h} h e {m} min"
+    return f"{m} min" if m else f"{s} s"
+
+
 def _br(d: date | None) -> str:
     return d.strftime("%d/%m/%Y") if d else "—"
 
@@ -97,7 +122,7 @@ def create_app(settings: Settings) -> Starlette:
         alerts.load_rules(db)
     watcher = alerts.Watcher(sf, vault, settings.public_url)
     env = Environment(loader=FileSystemLoader(HERE / "templates"), autoescape=select_autoescape(["html"]))
-    env.filters.update(local=_local, ago=_ago, br=_br)
+    env.filters.update(local=_local, ago=_ago, br=_br, size=_size, span=_span)
     login_throttle, api_throttle = Throttle(8, 600), Throttle(20, 600)
 
     def ip_of(request: Request) -> str:
@@ -259,7 +284,43 @@ def create_app(settings: Settings) -> Starlette:
         att = [c for c in clients if hs[c.id].level in ("warn", "bad")]
         return render(request, "overview.html", clients=clients, hs=hs, att=att, events=events, names=names,
                       versions=sorted(versions.items(), key=lambda kv: [int(p) if p.isdigit() else 0 for p in kv[0].split(".")], reverse=True),
-                      totals={"usados": sum(c.users or 0 for c in clients), "limite": sum(c.max_users for c in clients)})
+                      totals={"usados": sum(c.users or 0 for c in clients), "limite": sum(c.max_users for c in clients)},
+                      **_server())
+
+    def _server() -> dict[str, Any]:
+        """O servidor da própria central e o que ele guarda para distribuir (bloco da Visão geral, lido de novo a
+        cada poucos segundos pela página)."""
+        with sf() as db:
+            rows = sorted(db.scalars(select(Release)).all(), key=lambda r: releases.version_key(r.version), reverse=True)
+            installed: dict[str, int] = defaultdict(int)
+            for v in db.scalars(select(Client.version).where(Client.version != "")):
+                installed[v] += 1
+            latest = releases.latest_published(db)
+            dist = {"linhas": [{"versao": r.version, "commit": r.commit[:7], "situacao": r.status, "publicada": r.published,
+                                "tamanho": r.size, "pronta_em": r.ready_at, "clientes": installed.get(r.version, 0)} for r in rows],
+                    "publicada": latest.version if latest else "", "conferido": releases.last_seen(db),
+                    "montando": (releases.building(db) or Release(version="")).version,
+                    "ocupado": sum(r.size or 0 for r in rows if r.status == "pronta")}
+            last_contact = db.scalar(select(func.max(Client.last_seen_at)))
+        srv = hostinfo.snapshot(settings.data_dir)
+        rules = service.RULES
+
+        def level(pct: float | None, warn: float, bad: float) -> str:
+            return "" if pct is None else "bad" if pct >= bad else "warn" if pct >= warn else ""
+
+        for d in srv["discos"]:
+            d["nivel"] = level(d["pct"], rules.disk_warn, rules.disk_bad)
+        srv["cpu"]["nivel"] = level(srv["cpu"]["pct"], 80, 95)
+        srv["memoria"]["nivel"] = level(srv["memoria"]["pct"], 85, 95)
+        return {"srv": srv, "dist": dist, "now": utcnow(), "backup": _last_backup(settings.data_dir),
+                "build": releases.build_state(settings.data_dir), "watching": settings.watcher_enabled,
+                "disk_warn": int(rules.disk_warn), "disk_bad": int(rules.disk_bad),
+                "last_contact": last_contact}
+
+    @panel
+    async def overview_server(request: Request) -> Response:
+        html = env.get_template("_server.html").render(**_server())
+        return HTMLResponse(html, headers={"Cache-Control": "private, no-store"})
 
     @panel
     async def clients_page(request: Request) -> Response:
@@ -577,6 +638,7 @@ def create_app(settings: Settings) -> Starlette:
         Route("/entrar", login, methods=["GET", "POST"]),
         Route("/sair", logout, methods=["POST"]),
         Route("/", overview),
+        Route("/visao-geral/servidor", overview_server),
         Route("/clientes", clients_page, methods=["GET", "POST"]),
         Route("/clientes/{id:int}", client_page),
         Route("/clientes/{id:int}/contrato", client_contract, methods=["POST"]),

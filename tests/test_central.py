@@ -682,3 +682,75 @@ def test_imagem_instala_tudo_que_o_codigo_importa():
                 if nomes.get(topo, topo).lower() not in instalados:
                     faltando.add(topo)
     assert not faltando, f"faltam em dependencies: {sorted(faltando)}"
+
+
+# ---------------------------------------------------------------- servidor da central --------------------------------
+
+
+def _proc_falso(pasta, ocupado=100, parado=900):
+    pasta.mkdir(exist_ok=True)
+    (pasta / "stat").write_text(f"cpu  {ocupado} 0 0 {parado} 0 0 0 0 0 0\ncpu0 1 0 0 1 0 0 0 0 0 0\n")
+    (pasta / "cpuinfo").write_text("processor\t: 0\nmodel name\t: Intel(R) Xeon(R)  E5-2680\n\nprocessor\t: 1\nmodel name\t: Intel(R) Xeon(R)  E5-2680\n")
+    (pasta / "loadavg").write_text("0.42 0.30 0.25 1/300 999\n")
+    (pasta / "meminfo").write_text("MemTotal:  4000000 kB\nMemFree:  500000 kB\nMemAvailable:  3000000 kB\nSwapTotal:  1000000 kB\nSwapFree:  750000 kB\n")
+    (pasta / "uptime").write_text("93784.21 180000.00\n")
+    (pasta / "mounts").write_text("proc /proc proc rw 0 0\ntmpfs /dev tmpfs rw 0 0\n")
+    return pasta
+
+
+def test_servidor_le_processador_memoria_e_discos(tmp_path, monkeypatch):
+    from central import hostinfo
+
+    monkeypatch.setattr(hostinfo, "_cpu_last", None)
+    monkeypatch.setattr(hostinfo, "_cpu_pct", None)
+    proc, dados, host = _proc_falso(tmp_path / "proc"), tmp_path / "dados", tmp_path / "host"
+    (dados / "pacotes" / "0.49.0").mkdir(parents=True)
+    (dados / "pacotes" / "0.49.0" / "imagem.tar.gz").write_bytes(b"x" * 5000)
+    (dados / "central.db").write_bytes(b"y" * 2000)
+    (dados / "montagem").mkdir()
+    (dados / "montagem" / "log.txt").write_bytes(b"z" * 300)
+    host.mkdir()
+    (host / "hostname").write_text("mcp-central\n")
+    (host / "os-release").write_text('NAME="Debian"\nPRETTY_NAME="Debian GNU/Linux 12 (bookworm)"\n')
+    s = hostinfo.snapshot(str(dados), proc, host)
+    assert s["sistema"]["nome"] == "mcp-central" and s["sistema"]["sistema"] == "Debian GNU/Linux 12 (bookworm)"
+    assert s["cpu"]["modelo"] == "Intel(R) Xeon(R) E5-2680" and s["cpu"]["nucleos"] == 2 and s["cpu"]["carga"] == [0.42, 0.30, 0.25]
+    assert s["cpu"]["pct"] is None  # primeira leitura: nada para comparar
+    assert s["memoria"]["total"] == 4000000 * 1024 and s["memoria"]["pct"] == 25.0 and s["memoria"]["troca_usada"] == 250000 * 1024
+    assert s["no_ar_s"] == 93784.21
+    assert s["dados"] == {"pacotes": 5000, "banco": 2000, "outros": 300, "total": 7300}
+    # sem disco de verdade em /proc/mounts, sobra o da pasta de dados
+    assert [d["dados"] for d in s["discos"]] == [True] and s["discos"][0]["total"] > 0 and 0 <= s["discos"][0]["pct"] <= 100
+    # segunda leitura: 300 de 1000 tiques novos foram de trabalho
+    _proc_falso(proc, ocupado=400, parado=1600)
+    assert hostinfo.cpu(proc)["pct"] == 30.0
+    # sem /proc legível nada quebra
+    vazio = hostinfo.snapshot(str(tmp_path / "nao-existe"), tmp_path / "sem-proc", tmp_path / "sem-host")
+    assert vazio["memoria"]["pct"] is None and vazio["discos"] == [] and vazio["no_ar_s"] is None and vazio["sistema"]["nome"] == ""
+
+
+def test_visao_geral_mostra_o_servidor_da_central(env, painel):
+    from starlette.testclient import TestClient
+
+    c = env["c"]
+    _novo(painel, env)
+    html = c.get("/").text
+    for some in ("Versões instaladas", "Últimos acontecimentos"):
+        assert some not in html, some
+    assert html.index("Todos os clientes") < html.index("Servidor da central")
+    for tem in ("Clientes", "Críticos", "Em atenção", "Usuários em uso", "Hardware e sistema", "Discos", "Espaço livre",
+                "Versões para distribuição", "Serviços da central", 'data-url="/visao-geral/servidor"', "/static/servidor.js"):
+        assert tem in html, tem
+    parte = c.get("/visao-geral/servidor")
+    assert parte.status_code == 200 and "Hardware e sistema" in parte.text and "<html" not in parte.text
+    assert parte.headers["cache-control"] == "private, no-store"
+    assert c.get("/static/servidor.js").status_code == 200
+    anon = TestClient(c.app)
+    assert anon.get("/visao-geral/servidor", follow_redirects=False).headers["location"] == "/entrar"
+
+
+def test_tamanho_e_tempo_para_gente_ler():
+    from central.app import _size, _span
+
+    assert [_size(n) for n in (None, 0, 900, 150 * 1024**2, 1536 * 1024**2, 246 * 1024**3)] == ["—", "0 B", "900 B", "150 MB", "1,5 GB", "246 GB"]
+    assert [_span(s) for s in (None, 40, 600, 7800, 93784)] == ["—", "40 s", "10 min", "2 h e 10 min", "1 dia e 2 h"]

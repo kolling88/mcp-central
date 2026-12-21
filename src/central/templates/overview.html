@@ -17,16 +17,10 @@
 <div class="card"><div class="card-head"><div><h2>Precisam de atenção</h2><p>Clique no cliente para abrir a ficha.</p></div></div>
   <div class="scroll"><table><thead>{{ m.fleet_head() }}</thead><tbody>{% for c in att %}{{ m.fleet_row(c, hs[c.id]) }}{% endfor %}</tbody></table></div></div>
 {% endif %}
-<div class="grid2">
-  <div class="card"><div class="card-head"><h2>Versões instaladas</h2></div><div class="card-body">
-    {% for v, n in versions %}<div class="vbar"><span class="num">{{ v }}</span><i class="{{ 'old' if not loop.first }}" style="width:{{ n * 100 / clients | length }}%"></i><span class="small muted">{{ n }} cliente{{ 's' if n > 1 }}</span></div>
-    {% else %}<p class="muted">Nenhum servidor informou a versão ainda.</p>{% endfor %}
-    {% if versions | length > 1 %}<p class="small muted" style="margin-top:8px">Em cinza, versões anteriores à mais nova em uso.</p>{% endif %}</div></div>
-  <div class="card"><div class="card-head"><h2>Últimos acontecimentos</h2><a href="/incidentes" class="small">Ver todos</a></div><div class="card-body"><div class="timeline">
-    {% for e in events %}<div><time>{{ e.at | local('%d/%m %H:%M') }}</time>{{ m.dot(e.level) }}<div><b>{{ names.get(e.client_id, '') }}</b><div class="small muted">{{ e.title }}</div></div></div>
-    {% else %}<p class="muted">Nada aconteceu ainda.</p>{% endfor %}</div></div></div>
-</div>
 <div class="card"><div class="card-head"><h2>Todos os clientes</h2><a href="/clientes" class="small">Abrir lista completa</a></div>
   <div class="scroll"><table><thead>{{ m.fleet_head() }}</thead><tbody>{% for c in clients %}{{ m.fleet_row(c, hs[c.id]) }}{% endfor %}</tbody></table></div></div>
 {% endif %}
+<div class="head" style="margin-top:8px"><div><h2 style="margin:0">Servidor da central</h2><p>A máquina onde esta central roda e o que ela guarda para distribuir, em tempo real.</p></div></div>
+<div id="servidor" class="stack" data-url="/visao-geral/servidor">{% include "_server.html" %}</div>
+<script src="/static/servidor.js" defer></script>
 {% endblock %}

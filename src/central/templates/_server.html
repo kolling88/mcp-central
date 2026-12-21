@@ -1,0 +1,50 @@
+{% import "_m.html" as m %}
+{% set c = srv.cpu %}{% set mem = srv.memoria %}{% set d0 = srv.discos | selectattr('dados') | first %}
+{% set FASE = {'pedido': 'na fila', 'montando': 'montando', 'pronta': 'pronta', 'falhou': 'falhou'} %}
+<div class="tiles">
+  <div class="tile {{ c.nivel }}"><div class="k">Processador</div><div class="v num">{% if c.pct is none %}…{% else %}{{ c.pct | round | int }}%{% endif %}</div>
+    <div class="s">carga {{ c.carga | map('round', 2) | join(' · ') if c.carga else 'sem dado' }} · {{ c.nucleos }} núcleo{{ 's' if c.nucleos != 1 }}</div></div>
+  <div class="tile {{ mem.nivel }}"><div class="k">Memória</div><div class="v num">{% if mem.pct is none %}—{% else %}{{ mem.pct | round | int }}%{% endif %}</div>
+    <div class="s">{{ mem.usada | size }} de {{ mem.total | size }}</div></div>
+  <div class="tile {{ d0.nivel if d0 }}"><div class="k">Espaço livre</div><div class="v num">{{ d0.livre | size if d0 else '—' }}</div>
+    <div class="s">{% if d0 %}{{ d0.pct | round | int }}% usado de {{ d0.total | size }}{% else %}disco não identificado{% endif %}</div></div>
+  <div class="tile"><div class="k">Servidor no ar há</div><div class="v" style="font-size:20px;line-height:1.6">{{ srv.no_ar_s | span }}</div>
+    <div class="s">central há {{ srv.central_no_ar_s | span }}</div></div>
+</div>
+<div class="grid2 wide">
+  <div class="card"><div class="card-head"><h2>Hardware e sistema</h2></div><div class="card-body"><dl class="kv">
+    {% if srv.sistema.nome %}<dt>Nome do servidor</dt><dd class="mono">{{ srv.sistema.nome }}</dd>{% endif %}
+    {% if srv.sistema.sistema %}<dt>Sistema</dt><dd>{{ srv.sistema.sistema }}</dd>{% endif %}
+    <dt>Núcleo</dt><dd class="mono">{{ srv.sistema.nucleo }} · {{ srv.sistema.arquitetura }}</dd>
+    <dt>Processador</dt><dd>{{ c.modelo or 'modelo não informado' }} · {{ c.nucleos }} núcleo{{ 's' if c.nucleos != 1 }}</dd>
+    <dt>Uso do processador</dt><dd>{% if c.pct is none %}<span class="muted small">medindo…</span>{% else %}{{ m.meter(c.pct, (c.pct | round | int) ~ '%', c.nivel) }}{% endif %}</dd>
+    <dt>Memória</dt><dd>{% if mem.pct is none %}<span class="muted small">sem dado</span>{% else %}{{ m.meter(mem.pct, (mem.usada | size) ~ ' de ' ~ (mem.total | size), mem.nivel) }}{% endif %}</dd>
+    <dt>Memória de troca</dt><dd>{% if mem.troca_total %}{{ mem.troca_usada | size }} de {{ mem.troca_total | size }}{% else %}não configurada{% endif %}</dd>
+  </dl></div></div>
+  <div class="card"><div class="card-head"><div><h2>Discos</h2><p>Atenção a partir de {{ disk_warn }}% de uso, crítico em {{ disk_bad }}%.</p></div></div>
+    <div class="scroll"><table><thead><tr><th>Disco</th><th>Uso</th><th>Livre</th><th>Total</th></tr></thead><tbody>
+    {% for d in srv.discos %}<tr><td><span class="mono">{{ d.dispositivo or 'pasta de dados' }}</span>{% if d.dados %}<div class="muted small">banco e pacotes da central</div>{% endif %}</td>
+      <td>{{ m.meter(d.pct, (d.pct | round | int) ~ '%', d.nivel) }}</td><td class="num">{{ d.livre | size }}</td><td class="num">{{ d.total | size }}</td></tr>
+    {% else %}<tr><td colspan="4" class="muted">Nenhum disco identificado.</td></tr>{% endfor %}</tbody></table></div>
+    <div class="card-body"><dl class="kv">
+      <dt>Pacotes das versões</dt><dd class="num">{{ srv.dados.pacotes | size }}</dd>
+      <dt>Banco da central</dt><dd class="num">{{ srv.dados.banco | size }}</dd>
+      <dt>Outros arquivos</dt><dd class="num">{{ srv.dados.outros | size }}</dd></dl></div></div>
+  <div class="card"><div class="card-head"><div><h2>Versões para distribuição</h2><p>O que está guardado nesta central para os clientes baixarem.</p></div><a href="/versoes" class="small">Abrir Versões</a></div>
+    <div class="card-body"><dl class="kv">
+      <dt>Publicada</dt><dd>{% if dist.publicada %}<b class="num">{{ dist.publicada }}</b>{% else %}<span class="muted">nenhuma ainda</span>{% endif %}</dd>
+      <dt>No GitHub</dt><dd>{% if dist.conferido.versao %}<span class="num">{{ dist.conferido.versao }}</span> <span class="muted small">conferido {{ dist.conferido.conferido_em | local('%d/%m %H:%M') }}</span>{% else %}<span class="muted">ainda não conferido</span>{% endif %}</dd>
+      <dt>Montagem</dt><dd>{% if dist.montando %}{{ m.pill('warn', 'montando a ' ~ dist.montando) }}{% if build.fase %} <span class="muted small">{{ build.fase }}</span>{% endif %}{% else %}<span class="muted">nenhuma em andamento</span>{% endif %}</dd></dl></div>
+    <div class="scroll"><table><thead><tr><th>Versão</th><th>Situação</th><th>Tamanho</th><th>Clientes nela</th></tr></thead><tbody>
+    {% for r in dist.linhas %}<tr><td><b class="num">{{ r.versao }}</b> <span class="mono small muted">{{ r.commit }}</span></td>
+      <td>{% if r.publicada %}{{ m.pill('ok', 'publicada') }}{% elif r.situacao == 'falhou' %}{{ m.pill('bad', 'falhou') }}{% elif r.situacao == 'pronta' %}{{ m.pill('', 'guardada') }}{% else %}{{ m.pill('warn', FASE.get(r.situacao, r.situacao)) }}{% endif %}</td>
+      <td class="num">{{ r.tamanho | size if r.tamanho else '—' }}</td><td class="num">{{ r.clientes }}</td></tr>
+    {% else %}<tr><td colspan="4" class="muted">Nenhuma versão guardada ainda.</td></tr>{% endfor %}</tbody></table></div></div>
+  <div class="card"><div class="card-head"><h2>Serviços da central</h2></div><div class="card-body"><dl class="kv">
+    <dt>Painel e API</dt><dd>{{ m.pill('ok', 'no ar') }} <span class="muted small">há {{ srv.central_no_ar_s | span }}</span></dd>
+    <dt>Vigia de alertas</dt><dd>{% if watching %}{{ m.pill('ok', 'ligado') }}{% else %}{{ m.pill('warn', 'desligado') }}{% endif %}</dd>
+    <dt>Último contato de cliente</dt><dd>{% if last_contact %}{{ last_contact | ago }}{% else %}<span class="muted">nenhum ainda</span>{% endif %}</dd>
+    <dt>Último backup</dt><dd>{% if backup.quando %}{{ backup.quando | local }}{% if backup.atrasado %} {{ m.pill('warn', 'atrasado') }}{% endif %}{% else %}{{ m.pill('warn', 'nenhum ainda') }}{% endif %}</dd>
+    <dt>Última montagem</dt><dd>{% if build.fase %}{{ build.fase }}{% if build.em %} <span class="muted small">{{ build.em | local('%d/%m %H:%M') }}</span>{% endif %}{% else %}<span class="muted">nenhuma ainda</span>{% endif %}</dd></dl></div></div>
+</div>
+<p class="small muted" style="margin:0">Atualizado às {{ now | local('%H:%M:%S') }}. Esta parte se renova sozinha a cada 5 segundos.</p>

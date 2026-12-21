@@ -14,6 +14,9 @@ services:
       CENTRAL_TRUSTED_PROXIES: "*"
     volumes:
       - ../data:/data
+      # só leitura: o nome e o sistema da máquina, para a Visão geral mostrar o servidor da central
+      - /etc/hostname:/host/hostname:ro
+      - /etc/os-release:/host/os-release:ro
     ports:
       - "${CENTRAL_BIND:-127.0.0.1}:${CENTRAL_PORTA:-10094}:10094"
 

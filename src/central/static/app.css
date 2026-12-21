@@ -98,6 +98,7 @@ p { margin: 0; }
 .tile.bad { border-color: var(--bad-line); } .tile.bad .v { color: var(--bad); }
 .tile.warn { border-color: var(--warn-line); } .tile.warn .v { color: var(--warn); }
 .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+.grid2.wide { grid-template-columns: repeat(auto-fit, minmax(min(460px, 100%), 1fr)); }
 .grid3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
 .scroll { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; }
