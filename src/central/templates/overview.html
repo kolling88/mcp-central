@@ -15,10 +15,10 @@
 {% else %}
 {% if att %}
 <div class="card"><div class="card-head"><div><h2>Precisam de atenção</h2><p>Clique no cliente para abrir a ficha.</p></div></div>
-  <div class="scroll"><table><thead>{{ m.fleet_head() }}</thead><tbody>{% for c in att %}{{ m.fleet_row(c, hs[c.id]) }}{% endfor %}</tbody></table></div></div>
+  <div class="scroll"><table><thead>{{ m.fleet_head() }}</thead><tbody>{% for c in att %}{{ m.fleet_row(c, hs[c.id], ai_of(c)) }}{% endfor %}</tbody></table></div></div>
 {% endif %}
 <div class="card"><div class="card-head"><h2>Todos os clientes</h2><a href="/clientes" class="small">Abrir lista completa</a></div>
-  <div class="scroll"><table><thead>{{ m.fleet_head() }}</thead><tbody>{% for c in clients %}{{ m.fleet_row(c, hs[c.id]) }}{% endfor %}</tbody></table></div></div>
+  <div class="scroll"><table><thead>{{ m.fleet_head() }}</thead><tbody>{% for c in clients %}{{ m.fleet_row(c, hs[c.id], ai_of(c)) }}{% endfor %}</tbody>{{ m.fleet_foot(ai_totals(clients), clients | length) }}</table></div></div>
 {% endif %}
 <div class="head" style="margin-top:8px"><div><h2 style="margin:0">Servidor da central</h2><p>A máquina onde esta central roda e o que ela guarda para distribuir, em tempo real.</p></div></div>
 <div id="servidor" class="stack" data-url="/visao-geral/servidor">{% include "_server.html" %}</div>

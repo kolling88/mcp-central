@@ -7,7 +7,7 @@
     {% for k, t in [('ok', 'Tudo certo'), ('warn', 'Atenção'), ('bad', 'Crítico'), ('off', 'Aguardando')] %}<option value="{{ k }}" {{ 'selected' if sit == k }}>{{ t }}</option>{% endfor %}</select>
   <button class="btn">Filtrar</button></form>
 <div class="card"><div class="scroll"><table><thead>{{ m.fleet_head() }}</thead><tbody>
-  {% for c in clients %}{{ m.fleet_row(c, hs[c.id]) }}{% else %}<tr><td colspan="7" class="muted">{{ 'Nenhum cliente com esse filtro.' if total else 'Nenhum cliente cadastrado.' }}</td></tr>{% endfor %}</tbody></table></div></div>
+  {% for c in clients %}{{ m.fleet_row(c, hs[c.id], ai_of(c)) }}{% else %}<tr><td colspan="9" class="muted">{{ 'Nenhum cliente com esse filtro.' if total else 'Nenhum cliente cadastrado.' }}</td></tr>{% endfor %}</tbody>{{ m.fleet_foot(ai_totals(clients), clients | length) }}</table></div></div>
 <form class="card" method="post" action="/clientes" id="novo">{{ csrf }}
   <div class="card-head"><div><h2>Novo cliente</h2><p>O limite, a validade e os módulos podem ser ajustados depois, na ficha.</p></div></div>
   <div class="card-body stack"><div class="form">

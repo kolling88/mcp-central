@@ -26,7 +26,7 @@ from starlette.staticfiles import StaticFiles
 
 from . import __version__, alerts, hostinfo, licensing, releases, service
 from .config import Settings
-from .db import Admin, Client, Event, Heartbeat, Release, aware, log_event, make_session_factory, utcnow
+from .db import Admin, AiCost, Client, Event, Heartbeat, Release, aware, log_event, make_session_factory, utcnow
 from .passwords import hash_password, password_problem, verify_password
 from .service import ServiceError, Vault
 
@@ -88,6 +88,18 @@ def _size(n: float | None) -> str:
     return "—"
 
 
+def _usd(v: float | None) -> str:
+    """Valor em dólar no formato daqui: US$ 1.234,56."""
+    if v is None:
+        return "—"
+    return "US$ " + f"{float(v):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def _month(m: str | None) -> str:
+    """2026-12 vira 12/2026."""
+    return f"{m[5:7]}/{m[:4]}" if m and len(m) == 7 else "—"
+
+
 def _span(seconds: float | None) -> str:
     """Há quanto tempo: 3 dias e 4 h, 2 h e 10 min, 40 s."""
     if seconds is None:
@@ -122,7 +134,7 @@ def create_app(settings: Settings) -> Starlette:
         alerts.load_rules(db)
     watcher = alerts.Watcher(sf, vault, settings.public_url)
     env = Environment(loader=FileSystemLoader(HERE / "templates"), autoescape=select_autoescape(["html"]))
-    env.filters.update(local=_local, ago=_ago, br=_br, size=_size, span=_span)
+    env.filters.update(local=_local, ago=_ago, br=_br, size=_size, span=_span, usd=_usd, month=_month)
     login_throttle, api_throttle = Throttle(8, 600), Throttle(20, 600)
 
     def ip_of(request: Request) -> str:
@@ -142,6 +154,7 @@ def create_app(settings: Settings) -> Starlette:
         html = env.get_template(template).render(
             request=request, path=request.url.path, admin=request.session.get("admin"), version=__version__,
             messages=request.session.pop("flash", []), attention=attention, health=service.health,
+            ai_of=service.ai_columns, ai_totals=service.ai_totals,
             csrf=Markup(f'<input type="hidden" name="csrf" value="{csrf_of(request)}">'), **ctx)
         return HTMLResponse(html, status_code=status_code, headers={"Cache-Control": "private, no-store"})
 
@@ -367,6 +380,7 @@ def create_app(settings: Settings) -> Starlette:
             since = utcnow() - timedelta(days=30)
             beats = db.execute(select(Heartbeat.at, Heartbeat.disk_pct, Heartbeat.users).where(
                 Heartbeat.client_id == c.id, Heartbeat.at >= since).order_by(Heartbeat.at)).all()
+            ai_hist = db.scalars(select(AiCost).where(AiCost.client_id == c.id).order_by(AiCost.month.desc()).limit(24)).all()
             target = releases.target_for(db, c)
             versions = sorted(db.scalars(select(Release.version).where(Release.status == "pronta")),
                               key=releases.version_key, reverse=True)
@@ -376,7 +390,7 @@ def create_app(settings: Settings) -> Starlette:
         return render(request, "client.html", c=c, h=service.health(c), events=events, code=code, modules=MODULES,
                       aba=request.query_params.get("aba", "status"), disk=_spark(disk), public_url=settings.public_url,
                       today=utcnow().date(), code_hours=service.ACTIVATION_HOURS, target=target, versions=versions,
-                      policies=releases.POLICIES)
+                      policies=releases.POLICIES, ai=service.ai_columns(c), ai_hist=ai_hist)
 
     def _spark(points: list[tuple[datetime, float]]) -> dict | None:
         """Pontos do gráfico de disco (um por dia, o último de cada dia), já em coordenadas do SVG 300x110."""

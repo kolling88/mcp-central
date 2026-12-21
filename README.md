@@ -89,6 +89,15 @@ Marque o cliente como **Por arquivo**. A licença baixada na ficha dele já leva
 em Configuração › Licença no painel do cliente. Para atualizar, em Versões use "levar por arquivo" (manifesto, código e
 imagem), copie os três para uma pasta no servidor do cliente e rode `sudo ./atualizar.sh --pacote PASTA`.
 
+## Gasto de IA dos clientes (0.4.0)
+
+O servidor do cliente (MCP Server 0.52.0 em diante) envia no status o gasto de IA do mês atual e do mês anterior,
+somando todas as chaves dele (Anthropic, OpenRouter, OpenAI). A Visão geral e a lista Clientes mostram as duas
+colunas em dólar, com o total a cobrar no rodapé; a ficha do cliente tem a aba **Gasto com IA** com o valor por
+chave, a origem (medido pelo provedor, medição parcial ou calculado pelo MCP), a projeção do mês e os meses
+guardados (tabela `ai_costs`, um registro por cliente e mês). O mês segue o dia UTC. Cliente em versão anterior
+aparece como "sem dado".
+
 ## API do agente
 
 | Chamada | Para quê |

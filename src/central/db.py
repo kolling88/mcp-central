@@ -6,7 +6,21 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import JSON, Boolean, Date, DateTime, ForeignKey, Integer, String, Text, create_engine, event, inspect
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    Date,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    create_engine,
+    event,
+    inspect,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
 
 
@@ -113,6 +127,22 @@ class Event(Base):
     notify: Mapped[bool] = mapped_column(Boolean, default=False)
     notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     client: Mapped[Client | None] = relationship(back_populates="events")
+
+
+class AiCost(Base):
+    """Gasto de IA de um cliente em um mês (UTC), como o agente informou no último contato daquele mês.
+
+    O status do cliente só traz o mês atual e o anterior; esta tabela guarda cada mês fechado para a cobrança."""
+
+    __tablename__ = "ai_costs"
+    __table_args__ = (UniqueConstraint("client_id", "month", name="uq_ai_costs_client_month"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    client_id: Mapped[int] = mapped_column(ForeignKey("clients.id", ondelete="CASCADE"), index=True)
+    month: Mapped[str] = mapped_column(String(7))  # AAAA-MM
+    usd: Mapped[float] = mapped_column(default=0.0)
+    tokens: Mapped[int] = mapped_column(BigInteger, default=0)
+    keys: Mapped[list] = mapped_column(JSON, default=list)  # [{provedor, nome, usd, tokens, origem, calculado, medido}]
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class Release(Base):

@@ -754,3 +754,79 @@ def test_tamanho_e_tempo_para_gente_ler():
 
     assert [_size(n) for n in (None, 0, 900, 150 * 1024**2, 1536 * 1024**2, 246 * 1024**3)] == ["—", "0 B", "900 B", "150 MB", "1,5 GB", "246 GB"]
     assert [_span(s) for s in (None, 40, 600, 7800, 93784)] == ["—", "40 s", "10 min", "2 h e 10 min", "1 dia e 2 h"]
+
+
+# ---------------------------------------------------------------- gasto de IA ----------------------------------------
+
+
+def _ia(atual_mes, atual_usd, anterior_mes, anterior_usd, projetado=None):
+    chave = lambda nome, prov, usd, origem="calculado", medido=None: {
+        "provedor": prov, "nome": nome, "usd": usd, "tokens": 1000, "origem": origem, "calculado": usd, "medido": medido}
+    return {"moeda": "USD",
+            "atual": {"mes": atual_mes, "usd": atual_usd, "tokens": 3000, "projetado": projetado, "dias": 31, "dia": 21,
+                      "chaves": [chave("Anthropic da empresa", "anthropic", round(atual_usd - 1.5, 2), "medido", round(atual_usd - 1.5, 2)),
+                                 chave("openrouter", "openrouter", 1.0), chave("ChatGPT", "openai", 0.5, "parcial", 0.2)]},
+            "anterior": {"mes": anterior_mes, "usd": anterior_usd, "tokens": 9000, "chaves": [chave("Anthropic da empresa", "anthropic", anterior_usd)]}}
+
+
+def test_gasto_de_ia_nas_duas_colunas_e_na_ficha(env, painel):
+    from datetime import timedelta
+
+    from central.db import AiCost, utcnow
+
+    hoje = utcnow().date()
+    atual, anterior = hoje.strftime("%Y-%m"), (hoje.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+    c = env["c"]
+    cid, codigo = _novo(painel, env, nome="Cliente Com IA")
+    token = _ativar(env, codigo).json()["token"]
+    cid2, codigo2 = _novo(painel, env, nome="Cliente Antigo")
+    token2 = _ativar(env, codigo2).json()["token"]
+    assert _contato(env, token, {**STATUS, "ia": _ia(atual, 1234.56, anterior, 987.6, projetado=1800.0)}).status_code == 200
+    assert _contato(env, token2).status_code == 200  # versão que ainda não envia o gasto
+    for url in ("/", "/clientes"):
+        html = c.get(url).text
+        assert "IA mês atual" in html and "IA mês anterior" in html, url
+        assert "US$ 1.234,56" in html and "US$ 987,60" in html and "projeção US$ 1.800,00" in html, url
+        assert "sem dado" in html and "Total de IA a cobrar" in html and "1 de 2 clientes enviando o gasto" in html, url
+    ficha = c.get(f"/clientes/{cid}?aba=ia").text
+    for tem in ("Gasto com IA", "Anthropic da empresa", "OpenAI (ChatGPT)", "medido pelo provedor", "medição parcial",
+                "calculado pelo MCP", "US$ 1.233,06", "US$ 1.800,00", "Meses guardados", "US$ 987,60"):
+        assert tem in ficha, tem
+    assert "ainda não envia o gasto de IA" in c.get(f"/clientes/{cid2}?aba=ia").text
+    # o mês fica guardado e o contato seguinte atualiza o mesmo registro, sem duplicar
+    _contato(env, token, {**STATUS, "ia": _ia(atual, 1300.0, anterior, 990.0)})
+    with env["sf"]() as db:
+        linhas = {r.month: r.usd for r in db.query(AiCost).filter(AiCost.client_id == cid)}
+    assert linhas == {atual: 1300.0, anterior: 990.0}
+
+
+def test_gasto_de_ia_de_status_velho_vai_para_a_coluna_do_mes_certo():
+    from datetime import UTC, datetime
+
+    from central.db import Client
+
+    c = Client(name="x", status={"ia": _ia("2026-11", 50.0, "2026-10", 40.0)})
+    cols = service.ai_columns(c, datetime(2026, 12, 5, tzinfo=UTC))  # o cliente parou de chamar em novembro
+    assert cols["atual"] is None and cols["anterior"]["usd"] == 50.0 and cols["envia"] is True
+    cols = service.ai_columns(c, datetime(2027, 1, 5, tzinfo=UTC))
+    assert cols["atual"] is None and cols["anterior"] is None
+    assert service.ai_totals([c], datetime(2026, 12, 5, tzinfo=UTC)) == {"atual": 0, "anterior": 50.0, "projetado": 0, "enviam": 1}
+
+
+def test_gasto_de_ia_malformado_nao_entra():
+    assert service.clean_ai(None) is None and service.clean_ai("x") is None
+    assert service.clean_ai({"atual": {"mes": "dezembro", "usd": 1}}) is None
+    limpo = service.clean_ai({"atual": {"mes": "2026-12", "usd": "nan", "tokens": -5, "projetado": "x",
+                                        "chaves": [{"nome": "a" * 500, "usd": 1e12, "origem": "medido" * 9}, "lixo"]},
+                              "anterior": {"mes": "2026-13"}})
+    assert limpo["anterior"] is None and limpo["atual"]["usd"] == 0.0 and limpo["atual"]["tokens"] == 0
+    assert limpo["atual"]["projetado"] is None
+    assert len(limpo["atual"]["chaves"]) == 1 and len(limpo["atual"]["chaves"][0]["nome"]) == 120
+    assert limpo["atual"]["chaves"][0]["usd"] == 0.0 and len(limpo["atual"]["chaves"][0]["origem"]) == 12
+
+
+def test_dolar_e_mes_para_gente_ler():
+    from central.app import _month, _usd
+
+    assert [_usd(v) for v in (None, 0, 5, 1234.5, 1234567.891)] == ["—", "US$ 0,00", "US$ 5,00", "US$ 1.234,50", "US$ 1.234.567,89"]
+    assert _month("2026-12") == "12/2026" and _month(None) == "—"

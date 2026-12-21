@@ -9,7 +9,7 @@
   <div class="card-body stack"><div class="code-big">{{ code }}</div>
     <p class="small">No painel do MCP Server do cliente, abra <b>Configuração › Licença</b>, informe o endereço da central{% if public_url %} (<span class="mono">{{ public_url }}</span>){% endif %} e este código. O servidor dele passa a chamar a central sozinho; nada precisa ser aberto na rede do cliente.</p></div></div>
 {% endif %}
-<div class="tabs">{% for k, t in [('status', 'Status do servidor'), ('licenca', 'Licença e contrato'), ('hist', 'Histórico')] %}<a href="/clientes/{{ c.id }}?aba={{ k }}" {% if aba == k %}aria-current="page"{% endif %}>{{ t }}</a>{% endfor %}</div>
+<div class="tabs">{% for k, t in [('status', 'Status do servidor'), ('ia', 'Gasto com IA'), ('licenca', 'Licença e contrato'), ('hist', 'Histórico')] %}<a href="/clientes/{{ c.id }}?aba={{ k }}" {% if aba == k %}aria-current="page"{% endif %}>{{ t }}</a>{% endfor %}</div>
 
 {% if aba == 'licenca' %}
 <div class="grid2">
@@ -52,6 +52,33 @@
   </div>
 </div>
 
+{% elif aba == 'ia' %}
+{% set ORIGEM = {'medido': ('ok', 'medido pelo provedor'), 'parcial': ('warn', 'medição parcial'), 'calculado': ('', 'calculado pelo MCP')} %}
+{% if not ai.envia %}
+<div class="note">{% if c.mode == 'arquivo' %}Este cliente não tem saída para a internet: a central não recebe o gasto de IA dele.{% else %}O servidor deste cliente ainda não envia o gasto de IA. Ele passa a enviar a partir da versão 0.52.0 do MCP Server.{% endif %}</div>
+{% else %}
+<div class="tiles">
+  <div class="tile"><div class="k">Mês atual · {{ ai.mes_atual | month }}</div><div class="v num">{{ (ai.atual.usd if ai.atual else 0) | usd }}</div><div class="s">{{ '{:,}'.format(ai.atual.tokens if ai.atual else 0).replace(',', '.') }} tokens</div></div>
+  <div class="tile"><div class="k">Projeção do mês</div><div class="v num">{{ (ai.atual.projetado if ai.atual else none) | usd }}</div><div class="s">pelo ritmo dos dias corridos</div></div>
+  <div class="tile"><div class="k">Mês anterior · {{ ai.mes_anterior | month }}</div><div class="v num">{{ (ai.anterior.usd if ai.anterior else 0) | usd }}</div><div class="s">{{ '{:,}'.format(ai.anterior.tokens if ai.anterior else 0).replace(',', '.') }} tokens</div></div>
+</div>
+<div class="grid2 wide">
+  {% for titulo, mes in [('Mês atual por chave', ai.atual), ('Mês anterior por chave', ai.anterior)] %}
+  <div class="card"><div class="card-head"><div><h2>{{ titulo }}</h2><p>Soma de todas as chaves de IA do cliente. É o valor a cobrar.</p></div></div>
+    <div class="scroll"><table><thead><tr><th>Chave</th><th>Origem do valor</th><th class="r">Tokens</th><th class="r">Gasto</th></tr></thead><tbody>
+    {% for k in (mes.chaves if mes else []) %}<tr><td><b>{{ k.nome }}</b>{% if k.provedor %}<div class="muted small">{{ {'anthropic': 'Anthropic', 'openrouter': 'OpenRouter', 'openai': 'OpenAI (ChatGPT)'}.get(k.provedor, k.provedor) }}</div>{% endif %}</td>
+      <td>{{ m.pill(ORIGEM.get(k.origem, ('', k.origem))[0], ORIGEM.get(k.origem, ('', k.origem))[1]) }}{% if k.origem == 'parcial' %}<div class="muted small">medido {{ k.medido | usd }} · calculado {{ k.calculado | usd }}</div>{% endif %}</td>
+      <td class="r num">{{ '{:,}'.format(k.tokens).replace(',', '.') }}</td><td class="r num">{{ k.usd | usd }}</td></tr>
+    {% else %}<tr><td colspan="4" class="muted">Nenhum gasto de IA neste mês.</td></tr>{% endfor %}</tbody>
+    {% if mes and mes.chaves %}<tfoot><tr><td colspan="3"><b>Total</b></td><td class="r"><b class="num">{{ mes.usd | usd }}</b></td></tr></tfoot>{% endif %}</table></div></div>
+  {% endfor %}
+</div>
+<div class="card"><div class="card-head"><div><h2>Meses guardados</h2><p>O total de cada mês como o servidor do cliente informou por último. Mês em dia UTC, como os provedores fecham a conta.</p></div></div>
+  <div class="scroll"><table><thead><tr><th>Mês</th><th class="r">Tokens</th><th class="r">Gasto</th><th>Atualizado em</th></tr></thead><tbody>
+  {% for r in ai_hist %}<tr><td class="num">{{ r.month | month }}</td><td class="r num">{{ '{:,}'.format(r.tokens).replace(',', '.') }}</td><td class="r num">{{ r.usd | usd }}</td><td class="small">{{ r.updated_at | local }}</td></tr>
+  {% else %}<tr><td colspan="4" class="muted">Nenhum mês guardado ainda.</td></tr>{% endfor %}</tbody></table></div></div>
+<p class="small muted">"Medido pelo provedor" é o valor da conta da chave no provedor e inclui o que o cliente gastar com ela fora do MCP Server. "Calculado pelo MCP" é tokens vezes o preço de cada modelo.</p>
+{% endif %}
 {% elif aba == 'hist' %}
 <div class="card"><div class="card-head"><div><h2>Histórico</h2><p>Mudanças vistas no status, licenças emitidas e ações feitas na central.</p></div></div><div class="card-body"><div class="timeline">
   {% for e in events %}<div><time>{{ e.at | local('%d/%m %H:%M') }}</time>{{ m.dot(e.level) }}<div>{{ e.title }}{% if e.detail or e.actor %}<div class="small muted">{{ [e.detail, ('por ' ~ e.actor) if e.actor else ''] | select | join(' · ') }}</div>{% endif %}</div></div>

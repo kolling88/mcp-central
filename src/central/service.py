@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import re
 import secrets
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -14,7 +15,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy import delete, select
 
 from . import licensing
-from .db import Client, Heartbeat, aware, get_setting, log_event, set_setting, utcnow
+from .db import AiCost, Client, Heartbeat, aware, get_setting, log_event, set_setting, utcnow
 
 KEY_SETTING = "assinatura.chave"
 ACTIVATION_HOURS = 72
@@ -166,6 +167,71 @@ def _num(v: Any) -> float | None:
         return None
 
 
+MONTH_RE = re.compile(r"^20\d\d-(0[1-9]|1[0-2])$")
+
+
+def clean_ai(raw: Any) -> dict | None:
+    """Gasto de IA que o agente informa (mês atual e anterior). None = o servidor do cliente ainda não envia
+    (versão anterior à 0.52.0) ou mandou algo que não dá para ler."""
+    if not isinstance(raw, dict):
+        return None
+
+    def money(v: Any) -> float:
+        n = _num(v)
+        return round(n, 4) if n is not None and 0 <= n < 1e9 else 0.0
+
+    def month(m: Any) -> dict | None:
+        if not isinstance(m, dict) or not MONTH_RE.match(str(m.get("mes", ""))):
+            return None
+        keys = []
+        for k in (m.get("chaves") if isinstance(m.get("chaves"), list) else [])[:30]:
+            if isinstance(k, dict):
+                medido = _num(k.get("medido"))
+                keys.append({"provedor": str(k.get("provedor") or "")[:20], "nome": str(k.get("nome") or "")[:120],
+                             "usd": money(k.get("usd")), "tokens": int(money(k.get("tokens"))),
+                             "origem": str(k.get("origem") or "")[:12], "calculado": money(k.get("calculado")),
+                             "medido": money(medido) if medido is not None else None})
+        proj = _num(m.get("projetado"))
+        return {"mes": str(m["mes"]), "usd": money(m.get("usd")), "tokens": int(money(m.get("tokens"))), "chaves": keys,
+                "projetado": money(proj) if proj is not None else None}
+
+    atual, anterior = month(raw.get("atual")), month(raw.get("anterior"))
+    if atual is None:
+        return None
+    return {"moeda": "USD", "atual": atual, "anterior": anterior}
+
+
+def save_ai(db, client: Client, ai: dict | None) -> None:
+    """Guarda o gasto de cada mês informado (o do mês fechado fica para a cobrança mesmo depois de sair do status)."""
+    for m in ((ai or {}).get("atual"), (ai or {}).get("anterior")):
+        if not m:
+            continue
+        row = db.scalar(select(AiCost).where(AiCost.client_id == client.id, AiCost.month == m["mes"]))
+        if row is None:
+            row = AiCost(client_id=client.id, month=m["mes"])
+            db.add(row)
+        row.usd, row.tokens, row.keys, row.updated_at = m["usd"], m["tokens"], m["chaves"], utcnow()
+
+
+def ai_columns(client: Client, now: datetime | None = None) -> dict[str, Any]:
+    """As duas colunas da lista de clientes: gasto do mês atual e do mês anterior (UTC). Se o último status é de
+    outro mês (o cliente parou de chamar), o que ele chamava de "atual" passa para a coluna certa."""
+    today = (now or utcnow()).date()
+    cur = today.strftime("%Y-%m")
+    prev = (today.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+    ai = (client.status or {}).get("ia") or {}
+    by_month = {m["mes"]: m for m in (ai.get("anterior"), ai.get("atual")) if m}
+    return {"envia": bool(ai), "atual": by_month.get(cur), "anterior": by_month.get(prev), "mes_atual": cur, "mes_anterior": prev}
+
+
+def ai_totals(clients: list[Client], now: datetime | None = None) -> dict[str, Any]:
+    cols = [ai_columns(c, now) for c in clients]
+    return {"atual": round(sum((c["atual"] or {}).get("usd", 0) for c in cols), 2),
+            "anterior": round(sum((c["anterior"] or {}).get("usd", 0) for c in cols), 2),
+            "projetado": round(sum(((c["atual"] or {}).get("projetado") or (c["atual"] or {}).get("usd", 0)) for c in cols), 2),
+            "enviam": sum(1 for c in cols if c["envia"])}
+
+
 def clean_status(raw: Any) -> dict:
     """Só o que a central espera do agente, com tamanhos limitados (o que vem do cliente não é confiável)."""
     raw = raw if isinstance(raw, dict) else {}
@@ -196,6 +262,7 @@ def clean_status(raw: Any) -> dict:
                    "agendado": bool(backup.get("agendado", False))},
         "licenca": {"situacao": text(lic.get("situacao"), 20), "valida_ate": text(lic.get("valida_ate"), 20)},
         "incidentes": items(raw.get("incidentes"), ("quando", "texto", "nivel"), cap=20),
+        "ia": clean_ai(raw.get("ia")),
     }
 
 
@@ -297,6 +364,7 @@ def contact(db, vault: Vault, client: Client, raw_status: Any, ip: str = "", his
     client.users = st["usuarios"]["ativos"]
     if old_version and client.version != old_version:
         log_event(db, "versao.mudou", f"Atualizou de {old_version} para {client.version}", client=client, level="ok")
+    save_ai(db, client, st["ia"])
     after = sync_problems(db, client)
     db.add(Heartbeat(client_id=client.id, version=client.version, users=client.users, disk_pct=main_disk(st),
                      level=after.level))
