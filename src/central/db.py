@@ -89,6 +89,8 @@ class Client(Base):
     status: Mapped[dict] = mapped_column(JSON, default=dict)
     # o que pedia atenção na última conferência: {assunto: nível} (ver service.sync_problems)
     open_problems: Mapped[dict] = mapped_column(JSON, default=dict)
+    # incidentes que o administrador marcou como resolvidos: {assunto: {nivel, por, em}} (ver service.health)
+    resolved_problems: Mapped[dict] = mapped_column(JSON, default=dict)
     # última licença emitida
     license_text: Mapped[str] = mapped_column(Text, default="")
     license_until: Mapped[date | None] = mapped_column(Date, nullable=True)

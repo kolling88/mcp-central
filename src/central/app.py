@@ -460,6 +460,20 @@ def create_app(settings: Settings) -> Starlette:
                           level="warn" if c.suspended else "ok")
                 flash(request, "Licença suspensa: a central para de renovar. O servidor do cliente segue até o fim da carência."
                       if c.suspended else "Licença reativada.")
+            elif action == "incidente":
+                form = await request.form()
+                back = "/incidentes" if form.get("voltar") == "incidentes" else f"/clientes/{cid}"
+                try:
+                    if form.get("acao") == "reabrir":
+                        service.reopen_problem(db, c, str(form.get("chave", "")), who)
+                        flash(request, "Incidente reaberto.")
+                    else:
+                        service.resolve_problem(db, c, str(form.get("chave", "")), who)
+                        flash(request, "Incidente marcado como resolvido. Se a falha passar e voltar, abre um novo.")
+                except ServiceError as e:
+                    flash(request, str(e), "erro")
+                db.commit()
+                return go(back)
             elif action == "licenca":
                 text = service.license_for(db, vault, c, how="arquivo baixado", force=True)
                 db.commit()
@@ -499,10 +513,12 @@ def create_app(settings: Settings) -> Starlette:
             events = db.scalars(q).all()
             clients = db.scalars(select(Client).order_by(Client.name)).all()
         hs = {c.id: service.health(c) for c in clients}
-        open_now = [(c, lv, t) for c in clients for lv, t in hs[c.id].reasons if lv in ("warn", "bad")]
-        open_now.sort(key=lambda x: x[1] != "bad")
+        open_now = [(c, k, lv, t) for c in clients for k, (lv, t) in zip(hs[c.id].keys, hs[c.id].reasons, strict=True)
+                    if lv in ("warn", "bad")]
+        open_now.sort(key=lambda x: x[2] != "bad")
+        resolved = [(c, k, t, mark) for c in clients for k, _lv, t, mark in hs[c.id].resolved]
         return render(request, "events.html", events=events, names={c.id: c.name for c in clients}, level=level,
-                      open_now=open_now, rules=service.RULES)
+                      open_now=open_now, resolved=resolved, rules=service.RULES)
 
     @panel
     async def releases_page(request: Request) -> Response:

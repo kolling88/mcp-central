@@ -76,6 +76,10 @@ central nunca manda voltar para versão mais antiga, a não ser por versão fixa
   Valem para todos os clientes.
 - **Vigia**: a cada minuto a central confere os clientes pelo relógio. É ele que percebe quem parou de chamar.
   Problema novo, problema que piorou e problema resolvido entram no histórico (menu Incidentes).
+- **Marcar como resolvido** (menu Incidentes e ficha do cliente): o incidente sai da contagem e não gera novos avisos
+  enquanto for a mesma falha. Ele fica na lista "Marcados como resolvidos, mas a falha continua", com o botão Reabrir.
+  Quando o servidor do cliente informar que voltou ao normal, a marcação some; se falhar de novo, abre um incidente
+  novo. Se piorar (atenção para crítico), reabre sozinho.
 - **Avisos por e-mail** (Configuração): SMTP, remetente e destinatários; "só os críticos" ou "críticos e de
   atenção". Um e-mail quando o problema aparece, outro se piora e outro quando um crítico é resolvido. O mesmo
   problema não é avisado duas vezes. A senha do SMTP fica cifrada.

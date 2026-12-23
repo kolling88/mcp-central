@@ -121,8 +121,9 @@
       <text x="4" y="107" font-size="8" fill="var(--muted)">há {{ disk.days }} dia(s): {{ disk.first_pct | round | int }}%</text><text x="296" y="107" text-anchor="end" font-size="8" fill="var(--muted)">hoje: {{ disk.last_pct | round | int }}%</text></svg>
     {% else %}<p class="muted">O gráfico aparece depois de dois dias de contato.</p>{% endif %}</div></div>
 </div>
-{% if h.reasons %}<div class="card"><div class="card-head"><h2>O que pede atenção agora</h2></div>
-  {% for lv, t in h.reasons %}<div class="inc"><span class="sev {{ lv }}"></span><div class="what"><b>{{ t }}</b></div><div>{{ m.pill(lv, {'bad': 'Crítico', 'warn': 'Atenção', 'off': 'Aguardando'}.get(lv, lv)) }}</div></div>{% endfor %}</div>{% endif %}
+{% if h.reasons or h.resolved %}<div class="card"><div class="card-head"><h2>O que pede atenção agora</h2></div>
+  {% for lv, t in h.reasons %}<div class="inc"><span class="sev {{ lv }}"></span><div class="what"><b>{{ t }}</b></div><div>{{ m.pill(lv, {'bad': 'Crítico', 'warn': 'Atenção', 'off': 'Aguardando'}.get(lv, lv)) }}</div>{% if lv in ('warn', 'bad') %}{{ m.incident_form(c, h['keys'][loop.index0], 'resolver', 'Marcar como resolvido', 'cliente', csrf) }}{% endif %}</div>{% endfor %}
+  {% for k, lv, t, mark in h.resolved %}<div class="inc"><span class="sev off"></span><div class="what">{{ t }}<div class="small muted">Marcado como resolvido por {{ mark.por }} em {{ mark.em | local('%d/%m %H:%M') }}, a falha continua</div></div>{{ m.incident_form(c, k, 'reabrir', 'Reabrir', 'cliente', csrf) }}</div>{% endfor %}</div>{% endif %}
 {% if st.get('incidentes') %}<div class="card"><div class="card-head"><div><h2>Incidentes relatados pelo servidor</h2><p>Avisos que o próprio MCP Server do cliente registrou.</p></div></div>
   {% for i in st.incidentes %}<div class="inc"><span class="sev {{ 'bad' if i.nivel == 'caiu' else 'ok' }}"></span><div class="what">{{ i.texto }}<div class="small muted">{{ i.quando[:16] | replace('T', ' ') }}</div></div></div>{% endfor %}</div>{% endif %}
 {% endif %}

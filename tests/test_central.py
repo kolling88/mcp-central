@@ -830,3 +830,72 @@ def test_dolar_e_mes_para_gente_ler():
 
     assert [_usd(v) for v in (None, 0, 5, 1234.5, 1234567.891)] == ["—", "US$ 0,00", "US$ 5,00", "US$ 1.234,50", "US$ 1.234.567,89"]
     assert _month("2026-12") == "12/2026" and _month(None) == "—"
+
+
+def test_marcar_incidente_como_resolvido(env, painel):
+    cid, codigo = _novo(painel, env, nome="Cliente Teste")
+    token = _ativar(env, codigo).json()["token"]
+    caiu = {**STATUS, "conexoes": [{"nome": "erp", "banco": "firebird", "ok": False, "detalhe": "sem resposta"}]}
+    ok = {**STATUS, "conexoes": [{"nome": "erp", "banco": "firebird", "ok": True, "ms": 12}]}
+    nao_mediu = {**STATUS, "conexoes": []}  # logo depois de reiniciar o servidor do cliente
+    c = env["c"]
+
+    def situacao():
+        with env["sf"]() as db:
+            client = db.get(Client, cid)
+            h = service.health(client)
+            return h.level, [k for k in h.keys], [r[0] for r in h.resolved]
+
+    def eventos(kind):
+        with env["sf"]() as db:
+            return [e.title for e in db.scalars(select(Event).where(Event.client_id == cid, Event.kind == kind))]
+
+    _contato(env, token, caiu)
+    assert situacao()[0] == "bad"
+    assert "Marcar como resolvido" in c.get("/incidentes").text
+    assert "Marcar como resolvido" in c.get(f"/clientes/{cid}").text
+
+    r = painel(f"/clientes/{cid}/incidente", {"chave": "conexao:erp", "acao": "resolver", "voltar": "incidentes"})
+    assert r.status_code == 303 and r.headers["location"] == "/incidentes"
+    assert situacao() == ("ok", [], ["conexao:erp"])
+    html = c.get("/incidentes").text
+    assert "a falha continua" in html and "Reabrir" in html and "Nenhum cliente pede atenção" in html
+    assert eventos("incidente.resolvido") == ['Marcado como resolvido: Conexão com o banco "erp" falhando']
+
+    # a mesma falha no próximo status, ou um status sem a conexão medida: continua resolvido, sem novo aviso
+    _contato(env, token, caiu)
+    _contato(env, token, nao_mediu)
+    _contato(env, token, caiu)
+    assert situacao() == ("ok", [], ["conexao:erp"])
+    assert len(eventos("status.problema")) == 1 and not eventos("status.resolvido")
+
+    # voltou ao normal: a marcação some; a próxima queda abre de novo
+    _contato(env, token, ok)
+    assert situacao() == ("ok", [], [])
+    _contato(env, token, caiu)
+    assert situacao() == ("bad", ["conexao:erp"], [])
+
+    # reabrir desfaz a marcação; incidente que não está aberto é recusado
+    painel(f"/clientes/{cid}/incidente", {"chave": "conexao:erp", "acao": "resolver"})
+    painel(f"/clientes/{cid}/incidente", {"chave": "conexao:erp", "acao": "reabrir"})
+    assert situacao() == ("bad", ["conexao:erp"], [])
+    painel(f"/clientes/{cid}/incidente", {"chave": "nao-existe", "acao": "resolver"})
+    assert "já não está aberto" in c.get(f"/clientes/{cid}").text
+
+
+def test_incidente_resolvido_reabre_se_piorar(env, painel):
+    cid, codigo = _novo(painel, env, nome="Cliente Disco")
+    token = _ativar(env, codigo).json()["token"]
+
+    def disco(pct):
+        return {**STATUS, "discos": [{"nome": "Servidor", "pct": pct}], "conexoes": [], "servicos": []}
+
+    _contato(env, token, disco(78))
+    painel(f"/clientes/{cid}/incidente", {"chave": "disco", "acao": "resolver"})
+    _contato(env, token, disco(80))
+    with env["sf"]() as db:
+        assert service.health(db.get(Client, cid)).level == "ok"
+    _contato(env, token, disco(95))
+    with env["sf"]() as db:
+        client = db.get(Client, cid)
+        assert service.health(client).level == "bad" and not client.resolved_problems

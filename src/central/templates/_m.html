@@ -15,3 +15,4 @@
   <td class="r">{{ ai_cell(ai.atual, ai.envia) }}{% if ai.atual and ai.atual.projetado is not none %}<div class="muted small">projeção {{ ai.atual.projetado | usd }}</div>{% endif %}</td>
   <td class="r">{{ ai_cell(ai.anterior, ai.envia) }}</td></tr>{% endmacro %}
 {% macro dot(level) %}<span class="dot {{ {'info': 'info', 'ok': 'ok', 'warn': 'warn', 'bad': 'bad'}.get(level, '') }}"></span>{% endmacro %}
+{% macro incident_form(c, key, action, label, back, csrf) %}<form method="post" action="/clientes/{{ c.id }}/incidente">{{ csrf }}<input type="hidden" name="chave" value="{{ key }}"><input type="hidden" name="acao" value="{{ action }}"><input type="hidden" name="voltar" value="{{ back }}"><button class="btn sm">{{ label }}</button></form>{% endmacro %}

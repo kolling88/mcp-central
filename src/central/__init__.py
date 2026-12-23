@@ -1,3 +1,3 @@
 """Central do MCP Server: licenças, acompanhamento dos servidores dos clientes e versões."""
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"

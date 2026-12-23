@@ -271,12 +271,13 @@ class Health:
     level: str = "ok"  # ok | warn | bad | off
     reasons: list[tuple[str, str]] = field(default_factory=list)  # (nível, texto)
     keys: list[str] = field(default_factory=list)  # o assunto de cada motivo (disco, contato...), na mesma ordem
+    # marcados como resolvidos pelo administrador e que continuam acontecendo: (assunto, nível, texto, marcação)
+    resolved: list[tuple[str, str, str, dict]] = field(default_factory=list)
 
     def add(self, level: str, text: str, key: str = "") -> None:
         self.reasons.append((level, text))
         self.keys.append(key or text)
-        order = {"ok": 0, "off": 1, "warn": 2, "bad": 3}
-        if order[level] > order[self.level]:
+        if _LEVELS[level] > _LEVELS[self.level]:
             self.level = level
 
     @property
@@ -294,8 +295,27 @@ def main_disk(status: dict) -> float | None:
     return max(pcts) if pcts else None
 
 
+_LEVELS = {"ok": 0, "off": 1, "warn": 2, "bad": 3}
+
+
 def health(client: Client, now: datetime | None = None) -> Health:
-    """Situação do cliente pelo último status e pelo tempo sem contato."""
+    """Situação do cliente como o painel mostra: o que foi marcado como resolvido sai da conta enquanto a falha for a
+    mesma. Se piorar (atenção para crítico), volta a aparecer."""
+    full, marks = current_health(client, now), client.resolved_problems or {}
+    if not marks:
+        return full
+    shown = Health()
+    for key, (level, text) in zip(full.keys, full.reasons, strict=True):
+        mark = marks.get(key)
+        if mark and level in ("warn", "bad") and _LEVELS[level] <= _LEVELS.get(mark.get("nivel"), 0):
+            shown.resolved.append((key, level, text, mark))
+        else:
+            shown.add(level, text, key)
+    return shown
+
+
+def current_health(client: Client, now: datetime | None = None) -> Health:
+    """Situação do cliente pelo último status e pelo tempo sem contato, marcado como resolvido ou não."""
     now = now or utcnow()
     h, r = Health(), RULES
     st = client.status or {}
@@ -340,19 +360,61 @@ def sync_problems(db, client: Client, now: datetime | None = None) -> Health:
     """Compara o que pede atenção agora com o que já estava aberto para este cliente e registra só as mudanças:
     problema novo (ou que piorou) e problema resolvido. Cada registro novo fica marcado para o aviso por e-mail.
     Chamado a cada contato do agente e, de tempos em tempos, pelo vigia da central (cliente que parou de chamar)."""
-    h = health(client, now)
+    h = current_health(client, now)
     current = {k: [lv, t] for k, (lv, t) in zip(h.keys, h.reasons, strict=True) if lv in ("warn", "bad")}
     known = {k: (v if isinstance(v, list) else [v, k]) for k, v in (client.open_problems or {}).items()}
     for key, (level, text) in current.items():
         if key not in known or (known[key][0] == "warn" and level == "bad"):
             log_event(db, "status.problema", text, client=client, level=level, notify=True)
+    marks = dict(client.resolved_problems or {})
+    for key in marks:  # marcado e ainda não confirmado como normal: segue aberto, sem novo registro nem aviso
+        if key not in current and key in known and not _confirmed_gone(client, key):
+            current[key] = known[key]
     for key, (level, text) in known.items():
         if key not in current:
-            log_event(db, "contato.voltou" if key == "contato" else "status.resolvido",
-                      "Voltou a fazer contato" if key == "contato" else f"Resolvido: {text}", client=client, level="ok",
-                      notify=level == "bad")
-    client.open_problems = current
+            title = "Voltou a fazer contato" if key == "contato" else (
+                f"Voltou ao normal: {text}" if key in marks else f"Resolvido: {text}")
+            log_event(db, "contato.voltou" if key == "contato" else "status.resolvido", title, client=client, level="ok",
+                      notify=level == "bad" and key not in marks)
+    # a marcação vale só para aquela ocorrência: some quando a falha acaba (ou piora), e a próxima abre de novo
+    for key, mark in list(marks.items()):
+        if key not in current or (
+                key in current and _LEVELS[current[key][0]] > _LEVELS.get(mark.get("nivel"), 0)):
+            del marks[key]
+    client.resolved_problems, client.open_problems = marks, current
     return h
+
+
+def _confirmed_gone(client: Client, key: str) -> bool:
+    """Logo depois de reiniciar, o servidor do cliente ainda não testou as conexões e não as informa: isso não é a
+    falha ter passado. Conexão e serviço só contam como normais quando o status diz que estão no ar."""
+    kind, _, name = key.partition(":")
+    field_name = {"conexao": "conexoes", "servico": "servicos"}.get(kind)
+    if not field_name:
+        return True
+    return any(str(i.get("nome")) == name and i.get("ok") is True for i in (client.status or {}).get(field_name, []))
+
+
+def resolve_problem(db, client: Client, key: str, actor: str = "") -> str:
+    """Marca como resolvido um incidente aberto deste cliente. Devolve o texto dele."""
+    h = health(client)
+    for k, (level, text) in zip(h.keys, h.reasons, strict=True):
+        if k == key and level in ("warn", "bad"):
+            client.resolved_problems = {**(client.resolved_problems or {}),
+                                        key: {"nivel": level, "por": actor, "em": utcnow().isoformat()}}
+            log_event(db, "incidente.resolvido", f"Marcado como resolvido: {text}", client=client, level="ok", actor=actor)
+            return text
+    raise ServiceError("Esse incidente já não está aberto.")
+
+
+def reopen_problem(db, client: Client, key: str, actor: str = "") -> None:
+    marks = dict(client.resolved_problems or {})
+    if marks.pop(key, None) is None:
+        raise ServiceError("Esse incidente não está marcado como resolvido.")
+    client.resolved_problems = marks
+    h = health(client)
+    text = next((t for k, (_lv, t) in zip(h.keys, h.reasons, strict=True) if k == key), key)
+    log_event(db, "incidente.reaberto", f"Reaberto: {text}", client=client, actor=actor)
 
 
 def contact(db, vault: Vault, client: Client, raw_status: Any, ip: str = "", history_days: int = 90) -> dict:
