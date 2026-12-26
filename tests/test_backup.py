@@ -7,6 +7,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -48,6 +49,12 @@ exec(sys.argv[-1].replace("/data/", {str(raiz / "data") + "/"!r}))
     return {"rodar": rodar, "data": raiz / "data" / ".ultimo-backup", "bin": bindir, "cron": cron, "tmp": tmp_path}
 
 
+def _confere_data_nova(central):
+    """A data gravada é válida e de agora: uma linha em branco ou a data antiga não passam."""
+    gravada = datetime.fromisoformat(central["data"].read_text().strip())
+    assert abs(datetime.now(UTC) - gravada) < timedelta(minutes=5)
+
+
 def _destino_indisponivel(central) -> Path:
     (central["tmp"] / "arquivo").write_text("")
     return central["tmp"] / "arquivo" / "copia"
@@ -73,10 +80,11 @@ def _confere_falha(r, central):
 
 
 def test_copia_externa_concluida_registra_o_sucesso(central):
+    central["data"].write_bytes(ANTES)
     destino = central["tmp"] / "externo"
     r = central["rodar"](copia=destino)
     assert r.returncode == 0, r.stderr
-    assert central["data"].read_bytes() != b""
+    _confere_data_nova(central)
     assert len(list(destino.glob("central-*.db"))) == 1 and len(list(destino.glob("env-*"))) == 1
     assert "✓ backup em" in r.stdout
 
@@ -103,7 +111,42 @@ def test_sem_copia_externa_registra_o_sucesso(central):
     central["data"].write_bytes(ANTES)
     r = central["rodar"]()
     assert r.returncode == 0, r.stderr
-    assert central["data"].read_bytes() != ANTES
+    _confere_data_nova(central)
+    assert "✓ backup em" in r.stdout
+
+
+def test_destino_que_recusa_trocar_o_dono_registra_o_sucesso(central):
+    """NFS com root_squash e FAT/exFAT: o cp -p copia tudo e sai com erro."""
+    central["data"].write_bytes(ANTES)
+    destino = central["tmp"] / "externo"
+    _executavel(central["bin"] / "cp", f"""#!/bin/bash
+{shutil.which("cp")} "$@" || exit
+[[ "${{!#}}" == "{destino}/" ]] || exit 0
+for a; do [[ "$a" != -p ]] || exit 1; done
+""")
+    r = central["rodar"](copia=destino)
+    assert r.returncode == 0, r.stderr
+    _confere_data_nova(central)
+    assert len(list(destino.glob("central-*.db"))) == 1 and len(list(destino.glob("env-*"))) == 1
+    assert "✓ backup em" in r.stdout
+
+
+def test_falha_na_limpeza_do_destino_avisa_e_registra_o_sucesso(central):
+    central["data"].write_bytes(ANTES)
+    destino = central["tmp"] / "externo"
+    destino.mkdir()
+    for i in range(31):
+        for nome in (f"central-antiga-{i}.db", f"env-antiga-{i}"):
+            (destino / nome).write_text("")
+            os.utime(destino / nome, (i, i))
+    _executavel(central["bin"] / "rm", f"""#!/bin/bash
+for a; do [[ "$a" != "{destino}/"* ]] || exit 1; done
+exec {shutil.which("rm")} "$@"
+""")
+    r = central["rodar"](copia=destino)
+    assert r.returncode == 0, r.stderr
+    _confere_data_nova(central)
+    assert "limpeza das antigas" in r.stderr
     assert "✓ backup em" in r.stdout
 
 

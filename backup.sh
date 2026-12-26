@@ -18,8 +18,10 @@ ls -1t backups/env-* 2>/dev/null | tail -n +31 | xargs -r rm -f
 COPIA="$(sed -n 's/^CENTRAL_BACKUP_COPIA=//p' .env | head -1 | tr -d '\r"')"
 FEITO=1
 if [[ -n "$COPIA" ]]; then
-  if mkdir -p "$COPIA" 2>/dev/null && cp -p "backups/central-$QUANDO.db" "backups/env-$QUANDO" "$COPIA/" 2>/dev/null; then
-    ls -1t "$COPIA"/central-*.db 2>/dev/null | tail -n +31 | xargs -r rm -f; ls -1t "$COPIA"/env-* 2>/dev/null | tail -n +31 | xargs -r rm -f
+  if mkdir -p "$COPIA" 2>/dev/null && cp "backups/central-$QUANDO.db" "backups/env-$QUANDO" "$COPIA/" 2>/dev/null; then
+    { ls -1t "$COPIA"/central-*.db 2>/dev/null | tail -n +31 | xargs -r rm -f &&
+      ls -1t "$COPIA"/env-* 2>/dev/null | tail -n +31 | xargs -r rm -f; } ||
+      echo "  ! a cópia foi feita, mas a limpeza das antigas em $COPIA falhou" >&2
     echo "  ✓ cópia em $COPIA"
   else
     FEITO=0
