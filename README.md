@@ -84,7 +84,8 @@ central nunca manda voltar para versão mais antiga, a não ser por versão fixa
   atenção". Um e-mail quando o problema aparece, outro se piora e outro quando um crítico é resolvido. O mesmo
   problema não é avisado duas vezes. A senha do SMTP fica cifrada.
 - **Backup**: o `instalar.sh` agenda o `./backup.sh` todo dia às 02:40 (banco e `.env` em `backups/`, últimas 30
-  cópias). `CENTRAL_BACKUP_COPIA=/pasta/de/rede` no `.env` copia também para fora do servidor. Os pacotes das
+  cópias). `CENTRAL_BACKUP_COPIA=/pasta/de/rede` no `.env` copia também para fora do servidor; se essa
+  cópia falhar, o backup não é registrado como feito e o painel continua com a data anterior. Os pacotes das
   versões não entram no backup: a central monta de novo a partir do GitHub.
 
 ## Cliente sem internet
